@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { supabase, ensureFamily } from "./supabaseClient.js";
+import * as cloud from "./cloud.js";
 
 // ── "Familiar" ──────────────────────────────────────────────────────────────
 // USER SIDE: grid → one-at-a-time.   FAMILY SIDE: people · tree · invite.
@@ -13,7 +14,6 @@ const SEED = [
   { id: "hannah", name: "Hannah", relation: "Your granddaughter",   note: "A writer. Calls often.",        shape: "oval", c1: "#D9AE6B", c2: "#B07F38", photos: [], spouseId: null,    parentId: "brian" },
   { id: "luke",   name: "Luke",   relation: "Your grandson",        note: "A counselor. Very gentle.",    shape: "oval", c1: "#83A8A0", c2: "#557A72", photos: [], spouseId: null,    parentId: "brian" },
 ];
-const MOM = { id: "mom", name: "Mom", shape: "oval", c1: "#C9A24B", c2: "#A07A2E", photos: [], spouseId: "dad", parentId: null };
 
 const initials = (n) => ((n || "?").trim().split(/\s+/).map((w) => w[0] || "").slice(0, 2).join("").toUpperCase()) || "?";
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -38,20 +38,6 @@ function resizeImage(file, max = 720, quality = 0.74) {
   });
 }
 
-const _store = (() => {
-  if (typeof window !== "undefined" && window.storage) return window.storage;
-  let ok = false; try { localStorage.setItem("__t", "1"); localStorage.removeItem("__t"); ok = true; } catch {}
-  const mem = {};
-  return {
-    async get(k){ const v = ok ? localStorage.getItem(k) : (k in mem ? mem[k] : null); return v != null ? { value: v } : null; },
-    async set(k, v){ if (ok) { try { localStorage.setItem(k, v); } catch {} } else mem[k] = v; return { value: v }; },
-    async delete(k){ if (ok) localStorage.removeItem(k); else delete mem[k]; },
-  };
-})();
-const HAS_STORAGE = true;
-async function sget(k){ try{ const r = await _store.get(k); return r ? r.value : null; }catch{ return null; } }
-async function sset(k,v){ try{ await _store.set(k,v); return true; }catch{ return false; } }
-async function sdel(k){ try{ await _store.delete(k); }catch{} }
 
 function Frame({ person, photo, size, draggable, onDrag }) {
   const drag = useRef(null);
@@ -144,13 +130,11 @@ function PersonEditor({ person, all, onClose, onAddPhoto, onEditPhoto, onMakeMai
         <label className="field"><span>Partner / spouse</span>
           <select className="select" value={person.spouseId || ""} onChange={(e) => onSetPartner(e.target.value)}>
             <option value="">No partner</option>
-            <option value="mom">Mom</option>
             {others.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
           </select></label>
         <label className="field"><span>Child of</span>
           <select className="select" value={person.parentId || ""} onChange={(e) => onSetParent(e.target.value)}>
             <option value="">Top of the family</option>
-            <option value="mom">{"Mom & Dad"}</option>
             {others.map((o) => <option key={o.id} value={o.id}>{o.name + (o.spouseId && o.spouseId !== "mom" ? " & partner" : "")}</option>)}
           </select></label>
 
@@ -208,97 +192,124 @@ export default function Familiar() {
   const [crop, setCrop] = useState(null);
   const [contrib, setContrib] = useState({ open: false, sent: false, name: "", relation: "", photo: null });
   const [copied, setCopied] = useState(false);
+
   const [session, setSession] = useState(null);
   const [authReady, setAuthReady] = useState(false);
-  const bootedRef = useRef(false);
+  const [familyId, setFamilyId] = useState(null);
+  const [locked, setLocked] = useState(() => { try { return localStorage.getItem("off:locked") === "1"; } catch { return false; } });
+  const [pinPad, setPinPad] = useState(false);
+  const [pinEntry, setPinEntry] = useState("");
+  const holdRef = useRef(null);
+
   useEffect(() => {
-    const boot = (s) => { setSession(s); if (s && !bootedRef.current) { bootedRef.current = true; ensureFamily(s.user.id); } };
-    supabase.auth.getSession().then(({ data }) => { boot(data.session); setAuthReady(true); });
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => boot(s));
+    supabase.auth.getSession().then(({ data }) => { setSession(data.session); setAuthReady(true); });
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, sx) => setSession(sx));
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  useEffect(() => { (async () => {
-    const raw = await sget("familiar:meta:v1");
-    let base = SEED;
-    if (raw) { try { base = JSON.parse(raw); } catch { base = SEED; } }
-    const seedMap = Object.fromEntries(SEED.map((s) => [s.id, s]));
-    const hydrated = await Promise.all(base.map(async (m) => {
-      const seed = seedMap[m.id];
-      const spouseId = m.spouseId !== undefined ? m.spouseId : (seed ? seed.spouseId : null);
-      const parentId = m.parentId !== undefined ? m.parentId : (seed ? seed.parentId : null);
-      let photos = [];
-      try { const p = await sget("familiar:photos:" + m.id); if (p) { const a = JSON.parse(p); if (a && a.length) photos = a; } } catch {}
-      if (!photos.length) { const old = await sget("familiar:photo:" + m.id); if (old) photos = [{ id: "mig" + m.id, src: old, zoom: 1, ox: 50, oy: 50 }]; }
-      return { ...m, shape: m.shape || "oval", spouseId, parentId, photos };
-    }));
-    setPeople(hydrated);
-    setLoading(false);
-  })(); }, []);
-
-  const persistMeta = (list) => sset("familiar:meta:v1", JSON.stringify(list.map((p) => { const { photos, ...rest } = p; return { ...rest, hasPhotos: !!(photos && photos.length) }; })));
-  const commit = (list) => { setPeople(list); persistMeta(list); };
-  const updatePerson = (id, patch) => {
-    const list = people.map((p) => p.id === id ? { ...p, ...patch } : p);
-    commit(list);
-    if (patch.photos) sset("familiar:photos:" + id, JSON.stringify(patch.photos));
+  const refresh = async () => {
+    try { const r = await cloud.loadCircle(); setFamilyId(r.familyId); setPeople(r.people); }
+    catch (e) { console.error(e); }
   };
 
-  const openPerson = (id) => { const i = people.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setSide("user"); setUserView("focus"); } };
-  const move = (d) => { setIdx((i) => (i + d + people.length) % people.length); setFocusPhoto(0); };
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      try { await ensureFamily(session.user.id); const r = await cloud.loadCircle(); if (!cancelled) { setFamilyId(r.familyId); setPeople(r.people); } }
+      catch (e) { console.error(e); }
+      if (!cancelled) setLoading(false);
+    })();
+    return () => { cancelled = true; };
+  }, [session]);
 
-  const addPerson = () => {
-    if (!form.name.trim()) return;
+  const visible = people.filter((p) => !p.is_subject);
+
+  const openPerson = (id) => { const i = visible.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setSide("user"); setUserView("focus"); } };
+  const move = (d) => { setIdx((i) => (i + d + visible.length) % visible.length); setFocusPhoto(0); };
+
+  const updatePerson = async (id, patch) => {
+    setPeople((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+    const db = {};
+    if ("name" in patch) db.name = patch.name;
+    if ("relation" in patch) db.relation = patch.relation;
+    if ("note" in patch) db.note = patch.note;
+    if ("shape" in patch) db.shape = patch.shape;
+    if ("parentId" in patch) db.parent_id = patch.parentId;
+    if (Object.keys(db).length) { try { await cloud.updateMember(id, db); } catch (e) { console.error(e); } }
+  };
+
+  const addPerson = async () => {
+    if (!form.name.trim() || !familyId) return;
     const pal = [["#B58AB0","#8A5E86"],["#C9A24B","#A07A2E"],["#7C90A8","#566B86"],["#6E9080","#48695B"]];
     const c = pal[people.length % pal.length];
-    const id = "p" + Date.now();
-    const np = { id, name: form.name.trim(), relation: form.relation.trim() || "Family", note: form.note.trim(), shape: form.shape || "oval", c1: c[0], c2: c[1], photos: form.photos || [], spouseId: null, parentId: null };
-    commit([...people, np]);
-    if (np.photos.length) sset("familiar:photos:" + id, JSON.stringify(np.photos));
+    try {
+      const m = await cloud.createMember(familyId, { name: form.name.trim(), relation: form.relation.trim(), note: form.note.trim(), shape: form.shape || "oval", c1: c[0], c2: c[1], sort_order: people.length });
+      if (form.photos && form.photos.length) await cloud.addPhoto(familyId, m.id, form.photos[0].src, form.photos[0]);
+      await refresh();
+    } catch (e) { console.error(e); alert("Could not add: " + (e.message || e)); }
     setForm({ name: "", relation: "", note: "", photos: [], shape: "oval" });
   };
-  const removePerson = (id) => {
-    const list = people.filter((p) => p.id !== id).map((p) => ({ ...p, spouseId: p.spouseId === id ? null : p.spouseId, parentId: p.parentId === id ? null : p.parentId }));
-    commit(list); sdel("familiar:photos:" + id); setEditingId(null);
-  };
-  const makeMain = (id, photoId) => {
-    const p = people.find((x) => x.id === id); if (!p) return;
-    const ph = p.photos.find((x) => x.id === photoId); if (!ph) return;
-    updatePerson(id, { photos: [ph, ...p.photos.filter((x) => x.id !== photoId)] });
-  };
-  const setPartner = (id, value) => {
-    const list = people.map((p) => ({ ...p }));
-    const me = list.find((p) => p.id === id); if (!me) return;
-    if (me.spouseId && me.spouseId !== "mom") { const o = list.find((p) => p.id === me.spouseId); if (o) o.spouseId = null; }
-    if (value && value !== "mom") {
-      const np = list.find((p) => p.id === value);
-      if (np) { if (np.spouseId && np.spouseId !== "mom") { const npo = list.find((p) => p.id === np.spouseId); if (npo) npo.spouseId = null; } np.spouseId = id; }
-    }
-    me.spouseId = value || null;
-    commit(list);
-  };
+
+  const removePerson = async (id) => { try { await cloud.deleteMember(familyId, id); await refresh(); } catch (e) { console.error(e); } setEditingId(null); };
+  const makeMain = async (id, photoId) => { try { await cloud.setMainPhoto(id, photoId); await refresh(); } catch (e) { console.error(e); } };
+  const setPartner = async (id, value) => { try { await cloud.setSpouse(familyId, id, value || null); await refresh(); } catch (e) { console.error(e); } };
 
   const cropForPerson = (id, src) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: p ? p.shape : "oval", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
   const cropEdit = (id, ph) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, shape: p ? p.shape : "oval", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
   const cropForForm = (src) => setCrop({ target: "form", photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: form.shape || "oval", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
 
-  const saveCrop = () => {
+  const saveCrop = async () => {
     const cs = crop;
-    const obj = { id: cs.photoId || ("ph" + Date.now()), src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy };
-    if (cs.target === "form") { setForm((f) => ({ ...f, photos: [obj], shape: cs.shape })); }
-    else {
+    try {
+      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy }], shape: cs.shape })); }
+      else {
+        if (cs.isNew) await cloud.addPhoto(familyId, cs.target, cs.src, cs);
+        else await cloud.updatePhoto(cs.photoId, cs);
+        await cloud.updateMember(cs.target, { shape: cs.shape });
+        await refresh();
+      }
+    } catch (e) { console.error(e); alert("Photo error: " + (e.message || e)); }
+    setCrop(null);
+  };
+
+  const removeCrop = async () => {
+    const cs = crop;
+    if (cs.target !== "form") {
       const p = people.find((x) => x.id === cs.target);
-      if (p) { let photos = p.photos ? [...p.photos] : []; if (cs.isNew) { if (photos.length < 5) photos.push(obj); } else { photos = photos.map((ph) => ph.id === obj.id ? obj : ph); } updatePerson(cs.target, { photos, shape: cs.shape }); }
+      const ph = p && p.photos.find((x) => x.id === cs.photoId);
+      try { if (ph) await cloud.deletePhoto(ph); await refresh(); } catch (e) { console.error(e); }
     }
     setCrop(null);
   };
-  const removeCrop = () => { const cs = crop; if (cs.target !== "form") { const p = people.find((x) => x.id === cs.target); if (p) updatePerson(cs.target, { photos: p.photos.filter((ph) => ph.id !== cs.photoId) }); } setCrop(null); };
+
   const copyLink = async () => { try { await navigator.clipboard.writeText("ourfamilyfaces.com/c/MARY-7Q2K"); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch {} };
+
+  const lockToMom = () => {
+    let code = "";
+    try { code = localStorage.getItem("off:pin") || ""; } catch {}
+    if (!code) {
+      const set = window.prompt("Set a 4-digit code so you can get back into Family later:");
+      if (!set || !/^[0-9]{4}$/.test(set)) { alert("Please use exactly 4 digits."); return; }
+      try { localStorage.setItem("off:pin", set); } catch {}
+    }
+    try { localStorage.setItem("off:locked", "1"); } catch {}
+    setSide("user"); setUserView("grid"); setLocked(true);
+  };
+  const tryUnlock = () => {
+    let code = "";
+    try { code = localStorage.getItem("off:pin") || ""; } catch {}
+    if (code && pinEntry === code) {
+      try { localStorage.removeItem("off:locked"); } catch {}
+      setLocked(false); setPinPad(false); setPinEntry(""); setSide("family");
+    } else { setPinEntry(""); alert("That code didn't match."); }
+  };
 
   if (!authReady) return (<><style>{CSS}</style><div className="app"><div className="loader">Loading…</div></div></>);
   if (!session) return (<><style>{CSS}</style><SignIn /></>);
   if (loading) return (<><style>{CSS}</style><div className="app"><div className="loader">Setting up…</div></div></>);
-  const person = people[Math.min(idx, people.length - 1)] || people[0];
+  const person = visible[Math.min(idx, visible.length - 1)] || visible[0];
   const editingPerson = people.find((p) => p.id === editingId);
   const fp = person && person.photos && person.photos.length ? person.photos[Math.min(focusPhoto, person.photos.length - 1)] : null;
 
@@ -306,13 +317,13 @@ export default function Familiar() {
     <>
       <style>{CSS}</style>
       <div className="app">
-        <div className="bar">
+        {!locked && <div className="bar">
           <span className="barLabel">Preview · she never sees this bar</span>
           <div className="seg">
             <button className={"segBtn" + (side === "user" ? " on" : "")} onClick={() => { setSide("user"); setUserView("grid"); }}>Her screen</button>
             <button className={"segBtn" + (side === "family" ? " on" : "")} onClick={() => setSide("family")}>Family</button>
           </div>
-        </div>
+        </div>}
 
         <div className="stage">
           {side === "user" && userView === "grid" && (
@@ -320,7 +331,7 @@ export default function Familiar() {
               <p className="eyebrow">Our Family Faces</p>
               <h2 className="header">The people who love you</h2>
               <div className="grid">
-                {people.map((p) => (
+                {visible.map((p) => (
                   <button key={p.id} className="card" onClick={() => openPerson(p.id)}>
                     <Frame person={p} photo={p.photos && p.photos[0]} size={132} />
                     <span className="cardName">{p.name}</span>
@@ -342,7 +353,7 @@ export default function Familiar() {
                 <h1 className="name">{person.name}</h1>
                 {person.note && <p className="note">{person.note}</p>}
                 {person.photos && person.photos.length > 1 && <p className="photoCount">{Math.min(focusPhoto, person.photos.length - 1) + 1} / {person.photos.length} · tap photo for more</p>}
-                <div className="dots">{people.map((_, i) => <span key={i} className={"dot" + (i === idx ? " on" : "")} />)}</div>
+                <div className="dots">{visible.map((_, i) => <span key={i} className={"dot" + (i === idx ? " on" : "")} />)}</div>
                 <div className="nav">
                   <button className="round" onClick={() => move(-1)} aria-label="Previous">‹</button>
                   <button className="round" onClick={() => move(1)} aria-label="Next">›</button>
@@ -360,6 +371,7 @@ export default function Familiar() {
                 <button className={"segBtn" + (famView === "tree" ? " on" : "")} onClick={() => setFamView("tree")}>Tree</button>
                 <button className={"segBtn" + (famView === "invite" ? " on" : "")} onClick={() => setFamView("invite")}>Invite</button>
               </div>
+              <button className="handBtn" onClick={lockToMom}>Hand to Mom — lock to her screen</button>
 
               {famView === "people" && (
                 <>
@@ -368,7 +380,7 @@ export default function Familiar() {
                     {people.map((p) => (
                       <div key={p.id} className="row" onClick={() => setEditingId(p.id)} style={{ cursor: "pointer" }}>
                         <Frame person={p} photo={p.photos && p.photos[0]} size={56} />
-                        <div className="rowText"><span className="rowName">{p.name}</span><span className="rowRel">{p.relation}{p.photos && p.photos.length ? " · " + p.photos.length + " photo" + (p.photos.length > 1 ? "s" : "") : ""}</span></div>
+                        <div className="rowText"><span className="rowName">{p.name}</span><span className="rowRel">{p.is_subject ? "The person the app is for" : p.relation}{p.photos && p.photos.length ? " · " + p.photos.length + " photo" + (p.photos.length > 1 ? "s" : "") : ""}</span></div>
                         <span className="rowChev">›</span>
                       </div>
                     ))}
@@ -437,6 +449,25 @@ export default function Familiar() {
         </div>
       </div>
 
+      {locked && (
+        <>
+          <button className="unlockHot" aria-label="Unlock"
+            onPointerDown={() => { holdRef.current = setTimeout(() => setPinPad(true), 1200); }}
+            onPointerUp={() => clearTimeout(holdRef.current)}
+            onPointerLeave={() => clearTimeout(holdRef.current)} />
+          {pinPad && (
+            <div className="modalWrap" onClick={() => { setPinPad(false); setPinEntry(""); }}>
+              <div className="modal" onClick={(e) => e.stopPropagation()}>
+                <p className="addTitle">Enter your code</p>
+                <input className="pinInput" inputMode="numeric" type="password" value={pinEntry}
+                  onChange={(e) => setPinEntry(e.target.value.replace(/[^0-9]/g, "").slice(0, 4))} placeholder="••••" />
+                <button className="add" onClick={tryUnlock}>Unlock</button>
+                <button className="ghost" onClick={() => { setPinPad(false); setPinEntry(""); }}>Cancel</button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
       {editingPerson && (
         <PersonEditor person={editingPerson} all={people} onClose={() => setEditingId(null)}
           onAddPhoto={(src) => cropForPerson(editingPerson.id, src)}
@@ -455,7 +486,7 @@ export default function Familiar() {
 // ── True family tree: build couple/single "units", lay out by generation ──
 function Tree({ people, onPick }) {
   const NR = 24, D = 48, CG = 16, HGAP = 30, VGAP = 98, TOP = 38, SIDE = 28;
-  const all = [MOM, ...people];
+  const all = people;
   const map = {}; all.forEach((p) => (map[p.id] = p));
   const assigned = new Set(), units = [], unitOf = {};
   all.forEach((p) => {
@@ -511,7 +542,7 @@ function Tree({ people, onPick }) {
 
   const NodeG = ({ n }) => {
     const p = n.p, square = p.shape === "square", photo = p.photos && p.photos[0], clip = "tc-" + p.id;
-    const tap = p.id !== "mom";
+    const tap = !p.is_subject;
     return (
       <g onClick={() => tap && onPick(p.id)} style={{ cursor: tap ? "pointer" : "default" }}>
         <clipPath id={clip}>{square ? <rect x={n.cx - NR} y={n.cy - NR} width={2 * NR} height={2 * NR} rx={NR * 0.32} /> : <circle cx={n.cx} cy={n.cy} r={NR} />}</clipPath>
@@ -645,4 +676,7 @@ const CSS = `
 .signinCard .header{ margin-top:4px; }
 .signerr{ color:#9C3B2E; font-size:14px; margin:0 0 12px; }
 .signout{ border:1px solid var(--line); background:var(--card); color:var(--soft); font:inherit; font-family:'Nunito'; font-style:normal; font-weight:700; font-size:12px; padding:4px 10px; border-radius:999px; cursor:pointer; margin-left:4px; }
+.handBtn{ width:100%; border:1px solid var(--line); background:var(--card); color:var(--soft); font:inherit; font-weight:700; font-size:14px; padding:12px; border-radius:12px; cursor:pointer; margin:0 0 18px; }
+.unlockHot{ position:fixed; top:0; left:0; width:56px; height:56px; background:transparent; border:0; padding:0; z-index:70; }
+.pinInput{ width:100%; font:inherit; font-size:28px; letter-spacing:.4em; text-align:center; padding:14px; border:1px solid var(--line); border-radius:12px; background:#fff; color:var(--ink); margin-bottom:14px; }
 `;

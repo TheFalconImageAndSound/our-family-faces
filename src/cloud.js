@@ -1,0 +1,125 @@
+import { supabase } from "./supabaseClient.js";
+
+const BUCKET = "photos";
+const SIGNED_TTL = 60 * 60 * 24 * 7; // 7 days
+
+function dataURLtoBlob(dataURL) {
+  const [head, b64] = dataURL.split(",");
+  const mime = (head.match(/data:(.*?);/) || [])[1] || "image/jpeg";
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+
+export async function getFamily() {
+  const { data, error } = await supabase.from("families").select("*").limit(1);
+  if (error) throw error;
+  return data && data.length ? data[0] : null;
+}
+
+export async function loadCircle() {
+  const family = await getFamily();
+  if (!family) return { familyId: null, people: [] };
+  const familyId = family.id;
+
+  const { data: members, error: mErr } = await supabase
+    .from("members").select("*").eq("family_id", familyId).order("sort_order");
+  if (mErr) throw mErr;
+  const { data: photos, error: pErr } = await supabase
+    .from("photos").select("*").eq("family_id", familyId).order("sort_order");
+  if (pErr) throw pErr;
+
+  const paths = (photos || []).map((p) => p.storage_path);
+  const urlMap = {};
+  if (paths.length) {
+    const { data: signed } = await supabase.storage.from(BUCKET).createSignedUrls(paths, SIGNED_TTL);
+    (signed || []).forEach((sg) => { if (sg && sg.path && sg.signedUrl) urlMap[sg.path] = sg.signedUrl; });
+  }
+
+  const byMember = {};
+  (photos || []).forEach((ph) => {
+    (byMember[ph.member_id] = byMember[ph.member_id] || []).push({
+      id: ph.id, src: urlMap[ph.storage_path] || "", storage_path: ph.storage_path,
+      zoom: Number(ph.zoom), ox: Number(ph.ox), oy: Number(ph.oy),
+      is_main: ph.is_main, sort_order: ph.sort_order,
+    });
+  });
+  Object.keys(byMember).forEach((k) =>
+    byMember[k].sort((a, b) => (b.is_main ? 1 : 0) - (a.is_main ? 1 : 0) || a.sort_order - b.sort_order));
+
+  const people = (members || []).map((m) => ({
+    id: m.id, name: m.name, relation: m.relation || "", note: m.note || "",
+    shape: m.shape || "oval", c1: m.color1, c2: m.color2,
+    spouseId: m.spouse_id, parentId: m.parent_id, is_subject: m.is_subject,
+    photos: byMember[m.id] || [],
+  }));
+  return { familyId, people };
+}
+
+export async function createMember(familyId, f) {
+  const { data, error } = await supabase.from("members").insert({
+    family_id: familyId, name: f.name, relation: f.relation || "", note: f.note || "",
+    shape: f.shape || "oval", color1: f.c1, color2: f.c2, sort_order: f.sort_order || 0,
+  }).select().single();
+  if (error) throw error;
+  return data;
+}
+
+export async function updateMember(memberId, patch) {
+  const { error } = await supabase.from("members").update(patch).eq("id", memberId);
+  if (error) throw error;
+}
+
+export async function deleteMember(familyId, memberId) {
+  try {
+    const prefix = familyId + "/" + memberId;
+    const { data: list } = await supabase.storage.from(BUCKET).list(prefix);
+    if (list && list.length) await supabase.storage.from(BUCKET).remove(list.map((o) => prefix + "/" + o.name));
+  } catch (e) { console.error(e); }
+  const { error } = await supabase.from("members").delete().eq("id", memberId);
+  if (error) throw error;
+}
+
+export async function setSpouse(familyId, aId, bId) {
+  const { data: a } = await supabase.from("members").select("spouse_id").eq("id", aId).single();
+  if (a && a.spouse_id) await supabase.from("members").update({ spouse_id: null }).eq("id", a.spouse_id);
+  if (bId) {
+    const { data: b } = await supabase.from("members").select("spouse_id").eq("id", bId).single();
+    if (b && b.spouse_id) await supabase.from("members").update({ spouse_id: null }).eq("id", b.spouse_id);
+    await supabase.from("members").update({ spouse_id: aId }).eq("id", bId);
+  }
+  await supabase.from("members").update({ spouse_id: bId || null }).eq("id", aId);
+}
+
+export async function addPhoto(familyId, memberId, dataURL, crop) {
+  const id = (crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now());
+  const path = familyId + "/" + memberId + "/" + id + ".jpg";
+  const blob = dataURLtoBlob(dataURL);
+  const { error: upErr } = await supabase.storage.from(BUCKET).upload(path, blob, { contentType: "image/jpeg", upsert: true });
+  if (upErr) throw upErr;
+  const { count } = await supabase.from("photos").select("id", { count: "exact", head: true }).eq("member_id", memberId);
+  const isMain = !count || count === 0;
+  const { data, error } = await supabase.from("photos").insert({
+    id, family_id: familyId, member_id: memberId, storage_path: path,
+    zoom: crop.zoom, ox: crop.ox, oy: crop.oy, is_main: isMain, sort_order: count || 0,
+  }).select().single();
+  if (error) throw error;
+  return data;
+}
+
+export async function updatePhoto(photoId, crop) {
+  const { error } = await supabase.from("photos").update({ zoom: crop.zoom, ox: crop.ox, oy: crop.oy }).eq("id", photoId);
+  if (error) throw error;
+}
+
+export async function deletePhoto(photo) {
+  if (photo.storage_path) { try { await supabase.storage.from(BUCKET).remove([photo.storage_path]); } catch (e) { console.error(e); } }
+  const { error } = await supabase.from("photos").delete().eq("id", photo.id);
+  if (error) throw error;
+}
+
+export async function setMainPhoto(memberId, photoId) {
+  await supabase.from("photos").update({ is_main: false }).eq("member_id", memberId);
+  await supabase.from("photos").update({ is_main: true, sort_order: 0 }).eq("id", photoId);
+}
