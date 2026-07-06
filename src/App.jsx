@@ -42,12 +42,12 @@ function resizeImage(file, max = 720, quality = 0.74) {
 function Frame({ person, photo, size, draggable, onDrag }) {
   const drag = useRef(null);
   const square = person && person.shape === "square";
-  const br = square ? Math.round(size * 0.16) + "px" : "50%";
+  const br = square ? (typeof size === "number" ? Math.round(size * 0.16) + "px" : "12%") : "50%";
   const common = { width: size, height: size, borderRadius: br };
   if (!photo) {
     return (
       <div className="frame ph" style={{ ...common, background: `radial-gradient(120% 120% at 30% 25%, ${(person&&person.c1)||"#9aa"}, ${(person&&person.c2)||"#677"})` }}>
-        <span style={{ fontSize: size * 0.34 }}>{initials(person && person.name)}</span>
+        <span style={{ fontSize: typeof size === "number" ? size * 0.34 : "3rem" }}>{initials(person && person.name)}</span>
       </div>
     );
   }
@@ -347,17 +347,28 @@ export default function Familiar() {
               <div className="focusTop"><button className="back" onClick={() => setUserView("grid")}>‹ Everyone</button></div>
               <div className="focusBody">
                 <p className="relation">{person.relation}</p>
-                <div onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)} style={{ cursor: person.photos && person.photos.length > 1 ? "pointer" : "default" }}>
-                  <Frame person={person} photo={fp} size={300} />
+                <div className="heroWrap">
+                  {person.photos && person.photos.length > 1 && (
+                    <button className="photoArrow left" aria-label="Previous photo" onClick={() => setFocusPhoto((focusPhoto - 1 + person.photos.length) % person.photos.length)}>‹</button>
+                  )}
+                  <div className="heroPhoto" onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)}>
+                    <Frame person={person} photo={fp} size={"min(86vw, 66vh, 500px)"} />
+                  </div>
+                  {person.photos && person.photos.length > 1 && (
+                    <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
+                  )}
                 </div>
                 <h1 className="name">{person.name}</h1>
                 {person.note && <p className="note">{person.note}</p>}
-                {person.photos && person.photos.length > 1 && <p className="photoCount">{Math.min(focusPhoto, person.photos.length - 1) + 1} / {person.photos.length} · tap photo for more</p>}
-                <div className="dots">{visible.map((_, i) => <span key={i} className={"dot" + (i === idx ? " on" : "")} />)}</div>
-                <div className="nav">
-                  <button className="round" onClick={() => move(-1)} aria-label="Previous">‹</button>
-                  <button className="round" onClick={() => move(1)} aria-label="Next">›</button>
-                </div>
+                {person.photos && person.photos.length > 1 && (
+                  <div className="photoThumbs">
+                    {person.photos.map((ph, i) => (
+                      <button key={ph.id} className={"photoThumb" + (i === Math.min(focusPhoto, person.photos.length - 1) ? " on" : "")} onClick={() => setFocusPhoto(i)}>
+                        <Frame person={person} photo={ph} size={54} />
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -611,6 +622,13 @@ const CSS = `
 .name{ font-family:'Fraunces',serif; font-weight:600; font-size:46px; margin:6px 0 0; }
 .note{ font-size:19px; color:var(--soft); margin:2px 0 0; max-width:420px; }
 .photoCount{ color:var(--soft); font-size:14px; margin:0; }
+.heroWrap{ position:relative; display:flex; align-items:center; justify-content:center; width:100%; margin:2px 0; }
+.heroPhoto{ display:flex; align-items:center; justify-content:center; cursor:pointer; }
+.photoArrow{ position:absolute; top:50%; transform:translateY(-50%); width:58px; height:58px; border-radius:50%; border:0; background:rgba(252,249,243,.92); color:var(--ink); font-size:32px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:pointer; z-index:2; }
+.photoArrow.left{ left:4px; } .photoArrow.right{ right:4px; }
+.photoThumbs{ display:flex; justify-content:center; gap:12px; margin-top:8px; flex-wrap:wrap; }
+.photoThumb{ border:0; background:none; padding:0; cursor:pointer; border-radius:50%; outline:3px solid transparent; outline-offset:3px; opacity:.72; }
+.photoThumb.on{ outline-color:var(--sage); opacity:1; }
 .dots{ display:flex; gap:8px; margin-top:6px; }
 .dot{ width:9px; height:9px; border-radius:50%; background:#D6CAB7; } .dot.on{ background:var(--sage); }
 .nav{ display:flex; gap:26px; margin-top:10px; }
