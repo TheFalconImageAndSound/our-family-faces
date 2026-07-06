@@ -180,7 +180,7 @@ function PersonEditor({ person, all, onClose, onAddPhoto, onEditPhoto, onMakeMai
             {others.map((o) => <option key={o.id} value={o.id}>{o.name + (o.spouseId && o.spouseId !== "mom" ? " & partner" : "")}</option>)}
           </select></label>
 
-        <button className="ghost" onClick={onRemovePerson}>Remove from circle</button>
+        <button className="ghost" onClick={() => { if (window.confirm("Remove " + person.name + " from the circle? This deletes all of their photos too, and can't be undone.")) onRemovePerson(); }}>Remove from circle</button>
       </div>
     </div>
   );
