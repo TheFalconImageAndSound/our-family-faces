@@ -2,6 +2,13 @@
 -- Run this once in the Supabase SQL Editor (Project -> SQL Editor -> New query).
 -- It only ADDS columns/tables/policies; it does not touch or replace any existing
 -- policies on families/members/photos, so current owner access is untouched.
+--
+-- Note: cross-table RLS checks (e.g. "is this email an approved contributor of
+-- this family") are routed through SECURITY DEFINER helper functions rather
+-- than raw subqueries. Two tables whose policies directly subquery each other
+-- (families <-> family_contributors) causes Postgres to recurse forever
+-- evaluating one policy while evaluating the other -- the helper functions
+-- bypass RLS for their own internal lookup, which breaks that cycle.
 
 -- 1. Real, rotatable invite code on families -------------------------------
 alter table families add column if not exists invite_code text unique;
@@ -26,17 +33,6 @@ create table if not exists access_requests (
 
 alter table access_requests enable row level security;
 
-create policy "owners can view their access requests"
-  on access_requests for select
-  using (family_id in (select id from families where owner_id = auth.uid()));
-
-create policy "owners can update their access requests"
-  on access_requests for update
-  using (family_id in (select id from families where owner_id = auth.uid()));
-
--- no direct insert policy: requests are created only via request_access() below,
--- which runs as SECURITY DEFINER and validates the invite code itself.
-
 -- 3. Approved contributors (phase 2: admin approved this email) ------------
 create table if not exists family_contributors (
   id uuid primary key default gen_random_uuid(),
@@ -49,58 +45,106 @@ create table if not exists family_contributors (
 
 alter table family_contributors enable row level security;
 
+-- 4. Helper functions -- see note at top of file for why these exist ------
+create or replace function is_owner_of_family(fid uuid)
+returns boolean
+language sql
+security definer
+set search_path = public
+stable
+as $$
+  select exists(select 1 from families where id = fid and owner_id = auth.uid());
+$$;
+
+create or replace function contributor_family_ids()
+returns setof uuid
+language sql
+security definer
+set search_path = public
+stable
+as $$
+  select family_id from family_contributors where email = auth.email();
+$$;
+
+create or replace function contributor_member_ids()
+returns setof uuid
+language sql
+security definer
+set search_path = public
+stable
+as $$
+  select member_id from family_contributors where email = auth.email();
+$$;
+
+grant execute on function is_owner_of_family(uuid) to authenticated;
+grant execute on function contributor_family_ids() to authenticated;
+grant execute on function contributor_member_ids() to authenticated;
+
+-- 5. access_requests policies -----------------------------------------------
+create policy "owners can view their access requests"
+  on access_requests for select
+  using (is_owner_of_family(family_id));
+
+create policy "owners can update their access requests"
+  on access_requests for update
+  using (is_owner_of_family(family_id));
+
+-- no direct insert policy: requests are created only via request_access() below,
+-- which runs as SECURITY DEFINER and validates the invite code itself.
+
+-- 6. family_contributors policies -------------------------------------------
 create policy "owners can view their contributors"
   on family_contributors for select
-  using (family_id in (select id from families where owner_id = auth.uid()));
+  using (is_owner_of_family(family_id));
 
 create policy "owners can manage their contributors"
   on family_contributors for insert
-  with check (family_id in (select id from families where owner_id = auth.uid()));
+  with check (is_owner_of_family(family_id));
 
 create policy "owners can update their contributors"
   on family_contributors for update
-  using (family_id in (select id from families where owner_id = auth.uid()));
+  using (is_owner_of_family(family_id));
 
 create policy "owners can remove their contributors"
   on family_contributors for delete
-  using (family_id in (select id from families where owner_id = auth.uid()));
+  using (is_owner_of_family(family_id));
 
 create policy "contributors can see their own grant"
   on family_contributors for select
   using (email = auth.email());
 
--- 4. Let approved contributors read/write only their own family + their own
+-- 7. Let approved contributors read/write only their own family + their own
 --    member row and photos. Additive policies -- existing owner policies
 --    on these tables are untouched.
 create policy "contributors can view their family"
   on families for select
-  using (id in (select family_id from family_contributors where email = auth.email()));
+  using (id in (select contributor_family_ids()));
 
 create policy "contributors can view their own member row"
   on members for select
-  using (id in (select member_id from family_contributors where email = auth.email()));
+  using (id in (select contributor_member_ids()));
 
 create policy "contributors can update their own member row"
   on members for update
-  using (id in (select member_id from family_contributors where email = auth.email()));
+  using (id in (select contributor_member_ids()));
 
 create policy "contributors can view their own photos"
   on photos for select
-  using (member_id in (select member_id from family_contributors where email = auth.email()));
+  using (member_id in (select contributor_member_ids()));
 
 create policy "contributors can add their own photos"
   on photos for insert
-  with check (member_id in (select member_id from family_contributors where email = auth.email()));
+  with check (member_id in (select contributor_member_ids()));
 
 create policy "contributors can update their own photos"
   on photos for update
-  using (member_id in (select member_id from family_contributors where email = auth.email()));
+  using (member_id in (select contributor_member_ids()));
 
 create policy "contributors can delete their own photos"
   on photos for delete
-  using (member_id in (select member_id from family_contributors where email = auth.email()));
+  using (member_id in (select contributor_member_ids()));
 
--- 5. Storage: contributors may only touch objects under their own
+-- 8. Storage: contributors may only touch objects under their own
 --    "<family_id>/<member_id>/..." path (matches the path scheme cloud.js
 --    already uses). Check your "photos" bucket's existing policies match
 --    this folder convention -- adjust bucket_id below if yours differs.
@@ -108,30 +152,24 @@ create policy "contributors can upload their own photo"
   on storage.objects for insert to authenticated
   with check (
     bucket_id = 'photos'
-    and (storage.foldername(name))[2] in (
-      select member_id::text from family_contributors where email = auth.email()
-    )
+    and (storage.foldername(name))[2] in (select cid::text from contributor_member_ids() as cid)
   );
 
 create policy "contributors can view their own photo"
   on storage.objects for select to authenticated
   using (
     bucket_id = 'photos'
-    and (storage.foldername(name))[2] in (
-      select member_id::text from family_contributors where email = auth.email()
-    )
+    and (storage.foldername(name))[2] in (select cid::text from contributor_member_ids() as cid)
   );
 
 create policy "contributors can delete their own photo"
   on storage.objects for delete to authenticated
   using (
     bucket_id = 'photos'
-    and (storage.foldername(name))[2] in (
-      select member_id::text from family_contributors where email = auth.email()
-    )
+    and (storage.foldername(name))[2] in (select cid::text from contributor_member_ids() as cid)
   );
 
--- 6. Public, narrow entry points for the unauthenticated invite page --------
+-- 9. Public, narrow entry points for the unauthenticated invite page --------
 -- Returns just enough to render "Request to join X's circle" -- never
 -- exposes owner_id or any member data.
 create or replace function get_invite_family_name(p_invite_code text)
