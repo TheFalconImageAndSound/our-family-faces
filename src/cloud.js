@@ -1,4 +1,4 @@
-import { supabase } from "./supabaseClient.js";
+import { supabase, randomInviteCode } from "./supabaseClient.js";
 
 const BUCKET = "photos";
 const SIGNED_TTL = 60 * 60 * 24 * 7; // 7 days
@@ -20,7 +20,7 @@ export async function getFamily() {
 
 export async function loadCircle() {
   const family = await getFamily();
-  if (!family) return { familyId: null, people: [] };
+  if (!family) return { familyId: null, people: [], family: null };
   const familyId = family.id;
 
   const { data: members, error: mErr } = await supabase
@@ -54,7 +54,7 @@ export async function loadCircle() {
     spouseId: m.spouse_id, parentId: m.parent_id, is_subject: m.is_subject,
     photos: byMember[m.id] || [],
   }));
-  return { familyId, people };
+  return { familyId, people, family };
 }
 
 export async function createMember(familyId, f) {
@@ -68,6 +68,11 @@ export async function createMember(familyId, f) {
 
 export async function updateMember(memberId, patch) {
   const { error } = await supabase.from("members").update(patch).eq("id", memberId);
+  if (error) throw error;
+}
+
+export async function updateFamilySubjectName(familyId, name) {
+  const { error } = await supabase.from("families").update({ subject_name: name }).eq("id", familyId);
   if (error) throw error;
 }
 
@@ -122,4 +127,73 @@ export async function deletePhoto(photo) {
 export async function setMainPhoto(memberId, photoId) {
   await supabase.from("photos").update({ is_main: false }).eq("member_id", memberId);
   await supabase.from("photos").update({ is_main: true, sort_order: 0 }).eq("id", photoId);
+}
+
+// ── Invite / access requests / contributors ────────────────────────────────
+
+export async function getInviteFamilyName(code) {
+  const { data, error } = await supabase.rpc("get_invite_family_name", { p_invite_code: code });
+  if (error) throw error;
+  return data || null;
+}
+
+export async function requestAccess(code, email, name, relation) {
+  const { data, error } = await supabase.rpc("request_access", {
+    p_invite_code: code, p_email: email, p_name: name, p_relation: relation || "",
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function regenerateInviteCode(familyId) {
+  const code = randomInviteCode();
+  const { error } = await supabase.from("families").update({ invite_code: code }).eq("id", familyId);
+  if (error) throw error;
+  return code;
+}
+
+export async function loadAccessRequests(familyId) {
+  const { data, error } = await supabase.from("access_requests")
+    .select("*").eq("family_id", familyId).eq("status", "pending").order("created_at");
+  if (error) throw error;
+  return data || [];
+}
+
+export async function approveAccessRequest(familyId, request, sortOrder) {
+  const pal = [["#B58AB0","#8A5E86"],["#C9A24B","#A07A2E"],["#7C90A8","#566B86"],["#6E9080","#48695B"]];
+  const c = pal[sortOrder % pal.length];
+  const { data: member, error: mErr } = await supabase.from("members").insert({
+    family_id: familyId, name: request.name, relation: request.relation || "",
+    shape: "square", color1: c[0], color2: c[1], sort_order: sortOrder,
+  }).select().single();
+  if (mErr) throw mErr;
+
+  const { error: cErr } = await supabase.from("family_contributors").insert({
+    family_id: familyId, email: request.email, member_id: member.id,
+  });
+  if (cErr) throw cErr;
+
+  const { error: rErr } = await supabase.from("access_requests")
+    .update({ status: "approved", decided_at: new Date().toISOString() }).eq("id", request.id);
+  if (rErr) throw rErr;
+
+  return member;
+}
+
+export async function denyAccessRequest(requestId) {
+  const { error } = await supabase.from("access_requests")
+    .update({ status: "denied", decided_at: new Date().toISOString() }).eq("id", requestId);
+  if (error) throw error;
+}
+
+export async function loadContributors(familyId) {
+  const { data, error } = await supabase.from("family_contributors")
+    .select("*, members(name)").eq("family_id", familyId).order("created_at");
+  if (error) throw error;
+  return data || [];
+}
+
+export async function revokeContributor(id) {
+  const { error } = await supabase.from("family_contributors").delete().eq("id", id);
+  if (error) throw error;
 }

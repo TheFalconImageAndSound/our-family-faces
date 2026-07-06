@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import QRCode from "qrcode";
 import { supabase, ensureFamily } from "./supabaseClient.js";
 import * as cloud from "./cloud.js";
 
@@ -171,7 +172,109 @@ function SignIn() {
   );
 }
 
-export default function Familiar() {
+function PublicRequestAccess({ code }) {
+  const [status, setStatus] = useState("loading"); // loading | invalid | form | sent
+  const [subjectName, setSubjectName] = useState("");
+  const [form, setForm] = useState({ name: "", email: "", relation: "" });
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    cloud.getInviteFamilyName(code)
+      .then((name) => { if (cancelled) return; if (name) { setSubjectName(name); setStatus("form"); } else setStatus("invalid"); })
+      .catch(() => { if (!cancelled) setStatus("invalid"); });
+    return () => { cancelled = true; };
+  }, [code]);
+
+  const submit = async () => {
+    if (!form.name.trim() || !form.email.trim()) return;
+    setErr("");
+    try { await cloud.requestAccess(code, form.email.trim(), form.name.trim(), form.relation.trim()); setStatus("sent"); }
+    catch (e) { setErr(e.message || "Something went wrong. Please try again."); }
+  };
+
+  return (
+    <>
+      <style>{CSS}</style>
+      <div className="signinWrap">
+        <div className="signinCard">
+          <p className="eyebrow">Our Family Faces</p>
+          {status === "loading" && <p className="sub">Loading…</p>}
+          {status === "invalid" && (
+            <>
+              <h2 className="header">This link isn't valid</h2>
+              <p className="sub">Double check the link, or ask whoever sent it to send a new one.</p>
+            </>
+          )}
+          {status === "form" && (
+            <>
+              <h2 className="header">Request to join {subjectName}'s circle</h2>
+              <p className="sub">Tell us a bit about yourself. Once approved, come back and sign in with your email to add your own photo.</p>
+              <label className="field"><span>Your name</span>
+                <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Hannah" /></label>
+              <label className="field"><span>Your email</span>
+                <input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="you@example.com" /></label>
+              <label className="field"><span>How you're related to {subjectName}</span>
+                <input value={form.relation} onChange={(e) => setForm({ ...form, relation: e.target.value })} placeholder="e.g. Her granddaughter" /></label>
+              {err && <p className="signerr">{err}</p>}
+              <button className="add" onClick={submit}>Request access</button>
+            </>
+          )}
+          {status === "sent" && (
+            <div className="thanks">
+              <div className="check">✓</div>
+              <p className="thanksH">Request sent</p>
+              <p className="thanksP">Once approved, come back to this page and sign in with {form.email} to add your photo.</p>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function ContributorView({ me, subjectName, onField, onAddPhoto, onEditPhoto, onSignOut }) {
+  if (!me) {
+    return (
+      <>
+        <style>{CSS}</style>
+        <div className="app"><div className="loader">Something isn't set up right — ask whoever invited you to check your access.</div></div>
+      </>
+    );
+  }
+  const photos = me.photos || [];
+  return (
+    <>
+      <style>{CSS}</style>
+      <div className="app">
+        <div className="bar">
+          <span className="barLabel">{subjectName}'s circle</span>
+          <button className="signout" onClick={onSignOut}>Sign out</button>
+        </div>
+        <div className="scroll">
+          <p className="eyebrow">Your entry</p>
+          <h2 className="header">Keep your photo up to date</h2>
+          <p className="sub">This is what {subjectName} sees for you. Update it anytime.</p>
+          <div className="editPreview"><Frame person={me} photo={photos[0]} size={170} /></div>
+          <p className="thumbsLabel">Photos ({photos.length}/5)</p>
+          <div className="thumbs">
+            {photos.map((ph) => (
+              <div key={ph.id} className="thumb">
+                <button className="thumbBtn" onClick={() => onEditPhoto(ph)}><Frame person={me} photo={ph} size={64} /></button>
+              </div>
+            ))}
+            {photos.length < 5 && (<Uploader className="addTile" onPick={onAddPhoto}><span>＋</span><small>Add</small></Uploader>)}
+          </div>
+          <label className="field"><span>Your name</span><input value={me.name} onChange={(e) => onField("name", e.target.value)} /></label>
+          <label className="field"><span>How you're related to {subjectName}</span><input value={me.relation || ""} onChange={(e) => onField("relation", e.target.value)} /></label>
+          <label className="field"><span>A little note (optional)</span><input value={me.note || ""} onChange={(e) => onField("note", e.target.value)} /></label>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function FamiliarApp() {
   const [people, setPeople] = useState([]);
   const [loading, setLoading] = useState(true);
   const [side, setSide] = useState("user");
@@ -182,12 +285,16 @@ export default function Familiar() {
   const [form, setForm] = useState({ name: "", relation: "", note: "", photos: [], shape: "square" });
   const [editingId, setEditingId] = useState(null);
   const [crop, setCrop] = useState(null);
-  const [contrib, setContrib] = useState({ open: false, sent: false, name: "", relation: "", photo: null });
   const [copied, setCopied] = useState(false);
 
   const [session, setSession] = useState(null);
   const [authReady, setAuthReady] = useState(false);
   const [familyId, setFamilyId] = useState(null);
+  const [family, setFamily] = useState(null);
+  const [role, setRole] = useState(null);
+  const [pending, setPending] = useState([]);
+  const [contributors, setContributors] = useState([]);
+  const [qrUrl, setQrUrl] = useState("");
   const [locked, setLocked] = useState(() => { try { return localStorage.getItem("off:locked") === "1"; } catch { return false; } });
   const [pinPad, setPinPad] = useState(false);
   const [pinEntry, setPinEntry] = useState("");
@@ -200,7 +307,7 @@ export default function Familiar() {
   }, []);
 
   const refresh = async () => {
-    try { const r = await cloud.loadCircle(); setFamilyId(r.familyId); setPeople(r.people); }
+    try { const r = await cloud.loadCircle(); setFamilyId(r.familyId); setPeople(r.people); setFamily(r.family); }
     catch (e) { console.error(e); }
   };
 
@@ -209,22 +316,48 @@ export default function Familiar() {
     let cancelled = false;
     (async () => {
       setLoading(true);
-      try { await ensureFamily(session.user.id); const r = await cloud.loadCircle(); if (!cancelled) { setFamilyId(r.familyId); setPeople(r.people); } }
-      catch (e) { console.error(e); }
+      try {
+        await ensureFamily(session.user.id);
+        const r = await cloud.loadCircle();
+        if (!cancelled) {
+          setFamilyId(r.familyId); setPeople(r.people); setFamily(r.family);
+          setRole(r.family && r.family.owner_id === session.user.id ? "owner" : "contributor");
+        }
+      } catch (e) { console.error(e); }
       if (!cancelled) setLoading(false);
     })();
     return () => { cancelled = true; };
   }, [session]);
 
+  useEffect(() => {
+    if (famView !== "admin" || !familyId || role !== "owner") return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const [reqs, contribs] = await Promise.all([cloud.loadAccessRequests(familyId), cloud.loadContributors(familyId)]);
+        if (!cancelled) { setPending(reqs); setContributors(contribs); }
+      } catch (e) { console.error(e); }
+    })();
+    return () => { cancelled = true; };
+  }, [famView, familyId, role]);
+
   const visible = people.filter((p) => !p.is_subject);
   const subject = people.find((p) => p.is_subject);
-  const subjectName = (subject && subject.name) || "Mom";
-  const inviteCode = subjectName.toUpperCase().replace(/[^A-Z0-9]/g, "") + "-7Q2K";
+  const subjectName = (subject && subject.name) || (family && family.subject_name) || "Mom";
+  const inviteLink = family && family.invite_code ? window.location.origin + "/c/" + family.invite_code : "";
+
+  useEffect(() => {
+    if (!inviteLink) { setQrUrl(""); return; }
+    let cancelled = false;
+    QRCode.toDataURL(inviteLink, { margin: 1, width: 240 }).then((url) => { if (!cancelled) setQrUrl(url); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [inviteLink]);
 
   const openPerson = (id) => { const i = visible.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setSide("user"); setUserView("focus"); } };
   const move = (d) => { setIdx((i) => (i + d + visible.length) % visible.length); setFocusPhoto(0); };
 
   const updatePerson = async (id, patch) => {
+    const target = people.find((p) => p.id === id);
     setPeople((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
     const db = {};
     if ("name" in patch) db.name = patch.name;
@@ -233,6 +366,10 @@ export default function Familiar() {
     if ("shape" in patch) db.shape = patch.shape;
     if ("parentId" in patch) db.parent_id = patch.parentId;
     if (Object.keys(db).length) { try { await cloud.updateMember(id, db); } catch (e) { console.error(e); } }
+    if ("name" in patch && target && target.is_subject && familyId) {
+      try { await cloud.updateFamilySubjectName(familyId, patch.name); setFamily((f) => (f ? { ...f, subject_name: patch.name } : f)); }
+      catch (e) { console.error(e); }
+    }
   };
 
   const addPerson = async () => {
@@ -279,7 +416,31 @@ export default function Familiar() {
     setCrop(null);
   };
 
-  const copyLink = async () => { try { await navigator.clipboard.writeText("ourfamilyfaces.com/c/" + inviteCode); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch {} };
+  const copyLink = async () => { try { await navigator.clipboard.writeText(inviteLink); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch {} };
+
+  const regenerateCode = async () => {
+    if (!familyId) return;
+    if (!window.confirm("This invalidates the current invite link and QR code — anyone with the old one won't be able to request access anymore. Continue?")) return;
+    try { const code = await cloud.regenerateInviteCode(familyId); setFamily((f) => (f ? { ...f, invite_code: code } : f)); }
+    catch (e) { console.error(e); alert("Could not regenerate: " + (e.message || e)); }
+  };
+
+  const approveRequest = async (req) => {
+    try {
+      await cloud.approveAccessRequest(familyId, req, people.length);
+      setPending((p) => p.filter((r) => r.id !== req.id));
+      await refresh();
+      setContributors(await cloud.loadContributors(familyId));
+    } catch (e) { console.error(e); alert("Could not approve: " + (e.message || e)); }
+  };
+  const denyRequest = async (id) => {
+    try { await cloud.denyAccessRequest(id); setPending((p) => p.filter((r) => r.id !== id)); }
+    catch (e) { console.error(e); }
+  };
+  const revokeContrib = async (id) => {
+    try { await cloud.revokeContributor(id); setContributors((c) => c.filter((x) => x.id !== id)); }
+    catch (e) { console.error(e); }
+  };
 
   const lockToMom = () => {
     let code = "";
@@ -304,6 +465,21 @@ export default function Familiar() {
   if (!authReady) return (<><style>{CSS}</style><div className="app"><div className="loader">Loading…</div></div></>);
   if (!session) return (<><style>{CSS}</style><SignIn /></>);
   if (loading) return (<><style>{CSS}</style><div className="app"><div className="loader">Setting up…</div></div></>);
+
+  if (role === "contributor") {
+    const me = people[0];
+    return (
+      <>
+        <ContributorView me={me} subjectName={subjectName}
+          onField={(k, v) => me && updatePerson(me.id, { [k]: v })}
+          onAddPhoto={(src) => me && cropForPerson(me.id, src)}
+          onEditPhoto={(ph) => me && cropEdit(me.id, ph)}
+          onSignOut={() => supabase.auth.signOut()} />
+        {crop && <CropEditor state={crop} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
+      </>
+    );
+  }
+
   const person = visible[Math.min(idx, visible.length - 1)] || visible[0];
   const editingPerson = people.find((p) => p.id === editingId);
   const fp = person && person.photos && person.photos.length ? person.photos[Math.min(focusPhoto, person.photos.length - 1)] : null;
@@ -375,7 +551,7 @@ export default function Familiar() {
               <div className="seg famSeg">
                 <button className={"segBtn" + (famView === "people" ? " on" : "")} onClick={() => setFamView("people")}>People</button>
                 <button className={"segBtn" + (famView === "tree" ? " on" : "")} onClick={() => setFamView("tree")}>Tree</button>
-                <button className={"segBtn" + (famView === "invite" ? " on" : "")} onClick={() => setFamView("invite")}>Invite</button>
+                <button className={"segBtn" + (famView === "admin" ? " on" : "")} onClick={() => setFamView("admin")}>Admin</button>
               </div>
               <button className="handBtn" onClick={lockToMom}>Hand to Mom — lock to her screen</button>
 
@@ -414,40 +590,39 @@ export default function Familiar() {
                 </>
               )}
 
-              {famView === "invite" && (
+              {famView === "admin" && (
                 <>
-                  <p className="sub">Send one link to the whole family. Anyone opens it on their own phone and adds a photo — no account, no app to install.</p>
+                  <p className="sub">Share this link or QR code. Family members request access, and you decide who gets in.</p>
                   <div className="inviteCard">
-                    <div className="qrBox"><span>QR code</span><small>scannable code appears here in the live app</small></div>
-                    <div className="linkRow"><code className="link">ourfamilyfaces.com/c/{inviteCode}</code><button className="copy" onClick={copyLink}>{copied ? "Copied" : "Copy"}</button></div>
-                    <button className="ghost" onClick={() => setContrib({ open: true, sent: false, name: "", relation: "", photo: null })}>Preview what they see →</button>
-                    <p className="soon">Preview only here. In the live version this syncs to your family's private space and new photos land in People for you to approve.</p>
-                  </div>
-                  {contrib.open && (
-                    <div className="contrib">
-                      {!contrib.sent ? (
-                        <>
-                          <p className="eyebrow">From a family member's phone</p>
-                          <h3 className="contribH">Add yourself to {subjectName}'s circle</h3>
-                          <div className="addPhotoRow">
-                            <Frame person={{ name: contrib.name || "?", shape: "square", c1: "#9DB0A8", c2: "#6E847B" }} photo={contrib.photo ? { src: contrib.photo, zoom: 1, ox: 50, oy: 50 } : null} size={64} />
-                            <Uploader className="choose" onPick={(d) => setContrib({ ...contrib, photo: d })}>{contrib.photo ? "Change photo" : "Take / choose photo"}</Uploader>
-                          </div>
-                          <label className="field"><span>Your name</span><input value={contrib.name} onChange={(e) => setContrib({ ...contrib, name: e.target.value })} placeholder="e.g. Hannah" /></label>
-                          <label className="field"><span>How you're related to {subjectName}</span><input value={contrib.relation} onChange={(e) => setContrib({ ...contrib, relation: e.target.value })} placeholder="e.g. Her granddaughter" /></label>
-                          <button className="add" onClick={() => setContrib({ ...contrib, sent: true })}>Send to the family</button>
-                          <button className="ghost" onClick={() => setContrib({ ...contrib, open: false })}>Close preview</button>
-                        </>
-                      ) : (
-                        <div className="thanks">
-                          <div className="check">✓</div>
-                          <p className="thanksH">Thank you{contrib.name ? ", " + contrib.name : ""}!</p>
-                          <p className="thanksP">{subjectName}'s family will see your photo soon.</p>
-                          <button className="ghost" onClick={() => setContrib({ open: false, sent: false, name: "", relation: "", photo: null })}>Close preview</button>
-                        </div>
-                      )}
+                    <div className="qrBox">
+                      {qrUrl ? <img src={qrUrl} alt="Invite QR code" style={{ width: "100%", height: "100%", objectFit: "contain" }} /> : <span>QR code</span>}
                     </div>
-                  )}
+                    <div className="linkRow"><code className="link">{inviteLink}</code><button className="copy" onClick={copyLink}>{copied ? "Copied" : "Copy"}</button></div>
+                    <button className="ghost" onClick={regenerateCode}>Regenerate link — invalidates the old one</button>
+                  </div>
+
+                  <p className="thumbsLabel" style={{ marginTop: 24 }}>Pending requests ({pending.length})</p>
+                  {pending.length === 0 && <p className="sub">No one's asked to join yet.</p>}
+                  <div className="adminList">
+                    {pending.map((r) => (
+                      <div key={r.id} className="row">
+                        <div className="rowText"><span className="rowName">{r.name}</span><span className="rowRel">{r.email}{r.relation ? " · " + r.relation : ""}</span></div>
+                        <button className="copy" onClick={() => approveRequest(r)}>Approve</button>
+                        <button className="ghost" style={{ width: "auto", marginTop: 0 }} onClick={() => denyRequest(r.id)}>Deny</button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <p className="thumbsLabel" style={{ marginTop: 24 }}>Approved contributors ({contributors.length})</p>
+                  {contributors.length === 0 && <p className="sub">No one's been approved yet.</p>}
+                  <div className="adminList">
+                    {contributors.map((c) => (
+                      <div key={c.id} className="row">
+                        <div className="rowText"><span className="rowName">{c.members ? c.members.name : "(removed)"}</span><span className="rowRel">{c.email}</span></div>
+                        <button className="ghost" style={{ width: "auto", marginTop: 0 }} onClick={() => revokeContrib(c.id)}>Revoke</button>
+                      </div>
+                    ))}
+                  </div>
                 </>
               )}
             </div>
@@ -487,6 +662,12 @@ export default function Familiar() {
       {crop && <CropEditor state={crop} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
     </>
   );
+}
+
+export default function Root() {
+  const m = window.location.pathname.match(/^\/c\/([A-Za-z0-9]+)\/?$/);
+  if (m) return <PublicRequestAccess code={m[1]} />;
+  return <FamiliarApp />;
 }
 
 // ── True family tree: build couple/single "units", lay out by generation ──

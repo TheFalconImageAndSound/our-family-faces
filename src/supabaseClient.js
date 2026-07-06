@@ -5,8 +5,14 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_cm27ntOCnnFFZVCZ_lfV_Q_Pht9uF2q
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
+export function randomInviteCode() {
+  return (crypto && crypto.randomUUID ? crypto.randomUUID() : String(Math.random()))
+    .replace(/-/g, "").slice(0, 10).toUpperCase();
+}
+
 // On sign-in: make sure this admin has a family, and a "subject" member (Mom)
-// to anchor the family tree. Idempotent.
+// to anchor the family tree. Idempotent. For an approved contributor signing
+// in, this just finds the family they were linked to (via RLS) and leaves it alone.
 export async function ensureFamily(userId) {
   try {
     let { data: fams, error } = await supabase.from("families").select("*").limit(1);
@@ -14,7 +20,7 @@ export async function ensureFamily(userId) {
     let family = fams && fams.length ? fams[0] : null;
     if (!family) {
       const { data: created, error: e2 } = await supabase.from("families")
-        .insert({ owner_id: userId, name: "Our family", subject_name: "Mom" })
+        .insert({ owner_id: userId, name: "Our family", subject_name: "Mom", invite_code: randomInviteCode() })
         .select().single();
       if (e2) { console.error("family insert:", e2.message); return null; }
       family = created;
