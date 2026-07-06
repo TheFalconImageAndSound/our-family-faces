@@ -614,7 +614,7 @@ const CSS = `
 .photoCount{ color:var(--soft); font-size:14px; margin:0; }
 .heroWrap{ position:relative; display:flex; align-items:center; justify-content:center; width:100%; margin:2px 0; }
 .heroPhoto{ display:flex; align-items:center; justify-content:center; cursor:pointer; }
-.photoArrow{ position:absolute; top:50%; transform:translateY(-50%); width:58px; height:58px; border-radius:50%; border:0; background:rgba(252,249,243,.92); color:var(--ink); font-size:32px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:pointer; z-index:2; }
+.photoArrow{ position:absolute; top:82%; transform:translateY(-50%); width:58px; height:58px; border-radius:50%; border:0; background:rgba(252,249,243,.92); color:var(--ink); font-size:32px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:pointer; z-index:2; }
 .photoArrow.left{ left:4px; } .photoArrow.right{ right:4px; }
 .photoThumbs{ display:flex; justify-content:center; gap:12px; margin-top:8px; flex-wrap:wrap; }
 .photoThumb{ border:0; background:none; padding:0; cursor:pointer; border-radius:50%; outline:3px solid transparent; outline-offset:3px; opacity:.72; }
