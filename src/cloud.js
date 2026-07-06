@@ -41,7 +41,7 @@ export async function loadCircle() {
   (photos || []).forEach((ph) => {
     (byMember[ph.member_id] = byMember[ph.member_id] || []).push({
       id: ph.id, src: urlMap[ph.storage_path] || "", storage_path: ph.storage_path,
-      zoom: Number(ph.zoom), ox: Number(ph.ox), oy: Number(ph.oy),
+      zoom: Number(ph.zoom), ox: Number(ph.ox), oy: Number(ph.oy), note: ph.note || "",
       is_main: ph.is_main, sort_order: ph.sort_order,
     });
   });
@@ -107,14 +107,14 @@ export async function addPhoto(familyId, memberId, dataURL, crop) {
   const isMain = !count || count === 0;
   const { data, error } = await supabase.from("photos").insert({
     id, family_id: familyId, member_id: memberId, storage_path: path,
-    zoom: crop.zoom, ox: crop.ox, oy: crop.oy, is_main: isMain, sort_order: count || 0,
+    zoom: crop.zoom, ox: crop.ox, oy: crop.oy, note: crop.note || "", is_main: isMain, sort_order: count || 0,
   }).select().single();
   if (error) throw error;
   return data;
 }
 
 export async function updatePhoto(photoId, crop) {
-  const { error } = await supabase.from("photos").update({ zoom: crop.zoom, ox: crop.ox, oy: crop.oy }).eq("id", photoId);
+  const { error } = await supabase.from("photos").update({ zoom: crop.zoom, ox: crop.ox, oy: crop.oy, note: crop.note || "" }).eq("id", photoId);
   if (error) throw error;
 }
 

@@ -88,6 +88,8 @@ function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
         <p className="cropHint">Drag the photo to reposition</p>
         <label className="sliderRow"><span>Zoom</span>
           <input type="range" min="1" max="3" step="0.01" value={state.zoom} onChange={(e) => onChange({ zoom: parseFloat(e.target.value) })} /></label>
+        <label className="field"><span>Note for this photo (optional)</span>
+          <input value={state.note || ""} onChange={(e) => onChange({ note: e.target.value })} placeholder="e.g. At the lake house, summer 2019" /></label>
         <button className="add" onClick={onSave}>Done</button>
         {onRemove && <button className="ghost" onClick={onRemove}>Remove this photo</button>}
         <button className="ghost" onClick={onCancel}>Cancel</button>
@@ -388,14 +390,14 @@ function FamiliarApp() {
   const makeMain = async (id, photoId) => { try { await cloud.setMainPhoto(id, photoId); await refresh(); } catch (e) { console.error(e); } };
   const setPartner = async (id, value) => { try { await cloud.setSpouse(familyId, id, value || null); await refresh(); } catch (e) { console.error(e); } };
 
-  const cropForPerson = (id, src) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
-  const cropEdit = (id, ph) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
-  const cropForForm = (src) => setCrop({ target: "form", photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
+  const cropForPerson = (id, src) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
+  const cropEdit = (id, ph) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, note: ph.note || "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
+  const cropForForm = (src) => setCrop({ target: "form", photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
 
   const saveCrop = async () => {
     const cs = crop;
     try {
-      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy }], shape: cs.shape })); }
+      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy, note: cs.note }], shape: cs.shape })); }
       else {
         if (cs.isNew) await cloud.addPhoto(familyId, cs.target, cs.src, cs);
         else await cloud.updatePhoto(cs.photoId, cs);
@@ -535,6 +537,7 @@ function FamiliarApp() {
                     <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
                   )}
                 </div>
+                {fp && fp.note && <p className="photoNote">{fp.note}</p>}
                 <h1 className="name">{person.name}</h1>
                 {person.note && <p className="note">{person.note}</p>}
                 {person.photos && person.photos.length > 1 && (
@@ -802,6 +805,7 @@ const CSS = `
 .name{ font-family:'Fraunces',serif; font-weight:600; font-size:46px; margin:6px 0 0; }
 .note{ font-size:19px; color:var(--soft); margin:2px 0 0; max-width:420px; }
 .photoCount{ color:var(--soft); font-size:14px; margin:0; }
+.photoNote{ font-family:'Fraunces',serif; font-style:italic; color:var(--soft); font-size:17px; margin:2px 0 0; max-width:420px; }
 .heroWrap{ position:relative; display:flex; align-items:center; justify-content:center; width:100%; margin:2px 0; }
 .heroPhoto{ display:flex; align-items:center; justify-content:center; cursor:pointer; }
 .photoArrow{ position:absolute; top:82%; transform:translateY(-50%); width:58px; height:58px; border-radius:50%; border:0; background:rgba(252,249,243,.92); color:var(--ink); font-size:32px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:pointer; z-index:2; }
