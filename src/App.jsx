@@ -344,7 +344,7 @@ export default function Familiar() {
                     <button className="photoArrow left" aria-label="Previous photo" onClick={() => setFocusPhoto((focusPhoto - 1 + person.photos.length) % person.photos.length)}>‹</button>
                   )}
                   <div className="heroPhoto" onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)}>
-                    <Frame person={person} photo={fp} size={"min(64.5vw, 49.5vh, 375px)"} />
+                    <Frame person={person} photo={fp} size={"min(90vw, 62vh, 460px)"} />
                   </div>
                   {person.photos && person.photos.length > 1 && (
                     <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
