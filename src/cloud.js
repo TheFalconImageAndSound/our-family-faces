@@ -50,7 +50,7 @@ export async function loadCircle() {
 
   const people = (members || []).map((m) => ({
     id: m.id, name: m.name, relation: m.relation || "", note: m.note || "",
-    shape: m.shape || "oval", c1: m.color1, c2: m.color2,
+    shape: m.shape || "square", c1: m.color1, c2: m.color2,
     spouseId: m.spouse_id, parentId: m.parent_id, is_subject: m.is_subject,
     photos: byMember[m.id] || [],
   }));
@@ -60,7 +60,7 @@ export async function loadCircle() {
 export async function createMember(familyId, f) {
   const { data, error } = await supabase.from("members").insert({
     family_id: familyId, name: f.name, relation: f.relation || "", note: f.note || "",
-    shape: f.shape || "oval", color1: f.c1, color2: f.c2, sort_order: f.sort_order || 0,
+    shape: f.shape || "square", color1: f.c1, color2: f.c2, sort_order: f.sort_order || 0,
   }).select().single();
   if (error) throw error;
   return data;

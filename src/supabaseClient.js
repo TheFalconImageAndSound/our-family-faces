@@ -24,7 +24,7 @@ export async function ensureFamily(userId) {
     if (!subj || !subj.length) {
       await supabase.from("members").insert({
         family_id: family.id, name: family.subject_name || "Mom", is_subject: true,
-        relation: "", shape: "oval", color1: "#C9A24B", color2: "#A07A2E",
+        relation: "", shape: "square", color1: "#C9A24B", color2: "#A07A2E",
       });
     }
     return family;

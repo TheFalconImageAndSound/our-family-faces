@@ -8,11 +8,11 @@ import * as cloud from "./cloud.js";
 // from each couple down to their children and on to the next generation.
 
 const SEED = [
-  { id: "dad",    name: "Dad",    relation: "Your husband",         note: "Married 52 years.",            shape: "oval", c1: "#7C90A8", c2: "#566B86", photos: [], spouseId: "mom",   parentId: null },
-  { id: "brian",  name: "Brian",  relation: "Your son",             note: "Comes to see you on Sundays.", shape: "oval", c1: "#6E9080", c2: "#48695B", photos: [], spouseId: "maria", parentId: "mom" },
-  { id: "maria",  name: "Maria",  relation: "Your daughter-in-law", note: "Brian's wife. Loves to read.", shape: "oval", c1: "#C28C82", c2: "#9C6258", photos: [], spouseId: "brian", parentId: null },
-  { id: "hannah", name: "Hannah", relation: "Your granddaughter",   note: "A writer. Calls often.",        shape: "oval", c1: "#D9AE6B", c2: "#B07F38", photos: [], spouseId: null,    parentId: "brian" },
-  { id: "luke",   name: "Luke",   relation: "Your grandson",        note: "A counselor. Very gentle.",    shape: "oval", c1: "#83A8A0", c2: "#557A72", photos: [], spouseId: null,    parentId: "brian" },
+  { id: "dad",    name: "Dad",    relation: "Your husband",         note: "Married 52 years.",            shape: "square", c1: "#7C90A8", c2: "#566B86", photos: [], spouseId: "mom",   parentId: null },
+  { id: "brian",  name: "Brian",  relation: "Your son",             note: "Comes to see you on Sundays.", shape: "square", c1: "#6E9080", c2: "#48695B", photos: [], spouseId: "maria", parentId: "mom" },
+  { id: "maria",  name: "Maria",  relation: "Your daughter-in-law", note: "Brian's wife. Loves to read.", shape: "square", c1: "#C28C82", c2: "#9C6258", photos: [], spouseId: "brian", parentId: null },
+  { id: "hannah", name: "Hannah", relation: "Your granddaughter",   note: "A writer. Calls often.",        shape: "square", c1: "#D9AE6B", c2: "#B07F38", photos: [], spouseId: null,    parentId: "brian" },
+  { id: "luke",   name: "Luke",   relation: "Your grandson",        note: "A counselor. Very gentle.",    shape: "square", c1: "#83A8A0", c2: "#557A72", photos: [], spouseId: null,    parentId: "brian" },
 ];
 
 const initials = (n) => ((n || "?").trim().split(/\s+/).map((w) => w[0] || "").slice(0, 2).join("").toUpperCase()) || "?";
@@ -41,9 +41,7 @@ function resizeImage(file, max = 720, quality = 0.74) {
 
 function Frame({ person, photo, size, draggable, onDrag }) {
   const drag = useRef(null);
-  const square = person && person.shape === "square";
-  const br = square ? "14%" : "50%";
-  const common = { width: size, aspectRatio: "3 / 4", borderRadius: br };
+  const common = { width: size, aspectRatio: "3 / 4", borderRadius: "14%" };
   if (!photo) {
     return (
       <div className="frame ph" style={{ ...common, background: `radial-gradient(120% 120% at 30% 25%, ${(person&&person.c1)||"#9aa"}, ${(person&&person.c2)||"#677"})` }}>
@@ -76,7 +74,7 @@ function Uploader({ onPick, className, children }) {
 }
 
 function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
-  const person = { name: state.name, shape: state.shape, c1: state.c1, c2: state.c2 };
+  const person = { name: state.name, c1: state.c1, c2: state.c2 };
   const photo = { src: state.src, zoom: state.zoom, ox: state.ox, oy: state.oy };
   return (
     <div className="modalWrap">
@@ -89,12 +87,6 @@ function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
         <p className="cropHint">Drag the photo to reposition</p>
         <label className="sliderRow"><span>Zoom</span>
           <input type="range" min="1" max="3" step="0.01" value={state.zoom} onChange={(e) => onChange({ zoom: parseFloat(e.target.value) })} /></label>
-        <div className="shapeRow"><span className="shapeLabel">Frame</span>
-          <div className="seg">
-            <button className={"segBtn" + (state.shape === "oval" ? " on" : "")} onClick={() => onChange({ shape: "oval" })}>Oval</button>
-            <button className={"segBtn" + (state.shape === "square" ? " on" : "")} onClick={() => onChange({ shape: "square" })}>Square</button>
-          </div>
-        </div>
         <button className="add" onClick={onSave}>Done</button>
         {onRemove && <button className="ghost" onClick={onRemove}>Remove this photo</button>}
         <button className="ghost" onClick={onCancel}>Cancel</button>
@@ -187,7 +179,7 @@ export default function Familiar() {
   const [famView, setFamView] = useState("people");
   const [idx, setIdx] = useState(0);
   const [focusPhoto, setFocusPhoto] = useState(0);
-  const [form, setForm] = useState({ name: "", relation: "", note: "", photos: [], shape: "oval" });
+  const [form, setForm] = useState({ name: "", relation: "", note: "", photos: [], shape: "square" });
   const [editingId, setEditingId] = useState(null);
   const [crop, setCrop] = useState(null);
   const [contrib, setContrib] = useState({ open: false, sent: false, name: "", relation: "", photo: null });
@@ -245,20 +237,20 @@ export default function Familiar() {
     const pal = [["#B58AB0","#8A5E86"],["#C9A24B","#A07A2E"],["#7C90A8","#566B86"],["#6E9080","#48695B"]];
     const c = pal[people.length % pal.length];
     try {
-      const m = await cloud.createMember(familyId, { name: form.name.trim(), relation: form.relation.trim(), note: form.note.trim(), shape: form.shape || "oval", c1: c[0], c2: c[1], sort_order: people.length });
+      const m = await cloud.createMember(familyId, { name: form.name.trim(), relation: form.relation.trim(), note: form.note.trim(), shape: "square", c1: c[0], c2: c[1], sort_order: people.length });
       if (form.photos && form.photos.length) await cloud.addPhoto(familyId, m.id, form.photos[0].src, form.photos[0]);
       await refresh();
     } catch (e) { console.error(e); alert("Could not add: " + (e.message || e)); }
-    setForm({ name: "", relation: "", note: "", photos: [], shape: "oval" });
+    setForm({ name: "", relation: "", note: "", photos: [], shape: "square" });
   };
 
   const removePerson = async (id) => { try { await cloud.deleteMember(familyId, id); await refresh(); } catch (e) { console.error(e); } setEditingId(null); };
   const makeMain = async (id, photoId) => { try { await cloud.setMainPhoto(id, photoId); await refresh(); } catch (e) { console.error(e); } };
   const setPartner = async (id, value) => { try { await cloud.setSpouse(familyId, id, value || null); await refresh(); } catch (e) { console.error(e); } };
 
-  const cropForPerson = (id, src) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: p ? p.shape : "oval", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
-  const cropEdit = (id, ph) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, shape: p ? p.shape : "oval", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
-  const cropForForm = (src) => setCrop({ target: "form", photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: form.shape || "oval", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
+  const cropForPerson = (id, src) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
+  const cropEdit = (id, ph) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
+  const cropForForm = (src) => setCrop({ target: "form", photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
 
   const saveCrop = async () => {
     const cs = crop;
@@ -435,7 +427,7 @@ export default function Familiar() {
                           <p className="eyebrow">From a family member's phone</p>
                           <h3 className="contribH">Add yourself to Mary's circle</h3>
                           <div className="addPhotoRow">
-                            <Frame person={{ name: contrib.name || "?", shape: "oval", c1: "#9DB0A8", c2: "#6E847B" }} photo={contrib.photo ? { src: contrib.photo, zoom: 1, ox: 50, oy: 50 } : null} size={64} />
+                            <Frame person={{ name: contrib.name || "?", shape: "square", c1: "#9DB0A8", c2: "#6E847B" }} photo={contrib.photo ? { src: contrib.photo, zoom: 1, ox: 50, oy: 50 } : null} size={64} />
                             <Uploader className="choose" onPick={(d) => setContrib({ ...contrib, photo: d })}>{contrib.photo ? "Change photo" : "Take / choose photo"}</Uploader>
                           </div>
                           <label className="field"><span>Your name</span><input value={contrib.name} onChange={(e) => setContrib({ ...contrib, name: e.target.value })} placeholder="e.g. Hannah" /></label>
@@ -552,14 +544,12 @@ function Tree({ people, onPick }) {
   const tx = SIDE - minX;
 
   const NodeG = ({ n }) => {
-    const p = n.p, square = p.shape === "square", photo = p.photos && p.photos[0], clip = "tc-" + p.id;
+    const p = n.p, photo = p.photos && p.photos[0], clip = "tc-" + p.id;
     const tap = !p.is_subject;
     return (
       <g onClick={() => tap && onPick(p.id)} style={{ cursor: tap ? "pointer" : "default" }}>
-        <clipPath id={clip}>{square ? <rect x={n.cx - NR} y={n.cy - NR} width={2 * NR} height={2 * NR} rx={NR * 0.32} /> : <circle cx={n.cx} cy={n.cy} r={NR} />}</clipPath>
-        {square
-          ? <rect x={n.cx - NR} y={n.cy - NR} width={2 * NR} height={2 * NR} rx={NR * 0.32} className="nodeC" fill={photo ? "#fff" : `url(#tg-${p.id})`} />
-          : <circle cx={n.cx} cy={n.cy} r={NR} className="nodeC" fill={photo ? "#fff" : `url(#tg-${p.id})`} />}
+        <clipPath id={clip}><rect x={n.cx - NR} y={n.cy - NR} width={2 * NR} height={2 * NR} rx={NR * 0.32} /></clipPath>
+        <rect x={n.cx - NR} y={n.cy - NR} width={2 * NR} height={2 * NR} rx={NR * 0.32} className="nodeC" fill={photo ? "#fff" : `url(#tg-${p.id})`} />
         {photo
           ? <image href={photo.src} x={n.cx - NR} y={n.cy - NR} width={2 * NR} height={2 * NR} clipPath={`url(#${clip})`} preserveAspectRatio="xMidYMid slice" />
           : <text x={n.cx} y={n.cy + NR * 0.18} className="nodeInit" fontSize={NR * 0.55} textAnchor="middle">{initials(p.name)}</text>}
@@ -676,8 +666,6 @@ const CSS = `
 .sliderRow{ display:flex; align-items:center; gap:12px; margin-bottom:16px; }
 .sliderRow span{ font-weight:700; color:var(--soft); font-size:14px; width:46px; }
 .sliderRow input[type=range]{ flex:1; accent-color:var(--sage); height:30px; }
-.shapeRow{ display:flex; align-items:center; gap:12px; margin-bottom:18px; }
-.shapeLabel{ font-weight:700; color:var(--soft); font-size:14px; width:46px; }
 .sheetWrap{ position:fixed; inset:0; background:var(--paper); z-index:55; overflow:auto; }
 .sheet{ width:100%; max-width:620px; margin:0 auto; padding:16px 20px 48px; }
 .editPreview{ display:flex; justify-content:center; padding:10px 0 4px; }
