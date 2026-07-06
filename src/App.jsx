@@ -83,7 +83,7 @@ function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
         <p className="addTitle">Adjust photo</p>
         <div className="cropStage">
           <Frame person={person} photo={photo} size={250} draggable
-            onDrag={(dx, dy) => onChange({ ox: clamp(state.ox - dx * 0.3, 0, 100), oy: clamp(state.oy - dy * 0.3, 0, 100) })} />
+            onDrag={(dx, dy) => onChange({ ox: clamp(state.ox - (dx * 0.3) / state.zoom, 0, 100), oy: clamp(state.oy - (dy * 0.3) / state.zoom, 0, 100) })} />
         </div>
         <p className="cropHint">Drag the photo to reposition</p>
         <label className="sliderRow"><span>Zoom</span>
