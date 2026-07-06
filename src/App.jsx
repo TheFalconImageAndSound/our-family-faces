@@ -431,7 +431,13 @@ function FamiliarApp() {
       setPending((p) => p.filter((r) => r.id !== req.id));
       await refresh();
       setContributors(await cloud.loadContributors(familyId));
-    } catch (e) { console.error(e); alert("Could not approve: " + (e.message || e)); }
+    } catch (e) { console.error(e); alert("Could not approve: " + (e.message || e)); return; }
+
+    const { error } = await supabase.auth.signInWithOtp({ email: req.email, options: { emailRedirectTo: window.location.origin } });
+    if (error) {
+      console.error(error);
+      alert(req.name + " was approved, but their sign-in email couldn't be sent automatically (" + error.message + "). Let them know to sign in themselves at " + window.location.origin);
+    }
   };
   const denyRequest = async (id) => {
     try { await cloud.denyAccessRequest(id); setPending((p) => p.filter((r) => r.id !== id)); }
