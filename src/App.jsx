@@ -109,9 +109,12 @@ function Uploader({ onPick, className, children }) {
   );
 }
 
-function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
+function CropEditor({ state, people, onChange, onSave, onCancel, onRemove }) {
   const person = { name: state.name, c1: state.c1, c2: state.c2 };
   const photo = { src: state.src, zoom: state.zoom, ox: state.ox, oy: state.oy, imgW: state.imgW, imgH: state.imgH };
+  const taggedIds = state.taggedIds || [];
+  const taggable = (people || []).filter((p) => p.id !== state.target);
+  const toggleTag = (id) => onChange({ taggedIds: taggedIds.includes(id) ? taggedIds.filter((x) => x !== id) : [...taggedIds, id] });
   return (
     <div className="modalWrap">
       <div className="modal">
@@ -125,6 +128,15 @@ function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
           <input type="range" min="1" max="3" step="0.01" value={state.zoom} onChange={(e) => onChange({ zoom: parseFloat(e.target.value) })} /></label>
         <label className="field"><span>Note for this photo (optional)</span>
           <input value={state.note || ""} onChange={(e) => onChange({ note: e.target.value })} placeholder="e.g. At the lake house, summer 2019" /></label>
+        {taggable.length > 0 && (
+          <div className="field"><span>Who else is in this photo? (optional)</span>
+            <div className="tagChips">
+              {taggable.map((p) => (
+                <button key={p.id} type="button" className={"tagChip" + (taggedIds.includes(p.id) ? " on" : "")} onClick={() => toggleTag(p.id)}>{p.name}</button>
+              ))}
+            </div>
+          </div>
+        )}
         <button className="add" onClick={onSave}>Done</button>
         {onRemove && <button className="ghost" onClick={onRemove}>Remove this photo</button>}
         <button className="ghost" onClick={onCancel}>Cancel</button>
@@ -366,6 +378,9 @@ function MomScreen({ people, onBack }) {
                   )}
                 </div>
                 {fp && fp.note && <p className="photoNote">{fp.note}</p>}
+                {fp && fp.taggedIds && fp.taggedIds.length > 0 && (
+                  <p className="photoTags">With {fp.taggedIds.map((id) => { const t = people.find((x) => x.id === id); return t && t.name; }).filter(Boolean).join(", ")}</p>
+                )}
                 <h1 className="name">{person.name}</h1>
                 {person.note && <p className="note">{person.note}</p>}
                 {person.photos && person.photos.length > 1 && (
@@ -506,22 +521,22 @@ function FamiliarApp() {
   const makeMain = async (id, photoId) => { try { await cloud.setMainPhoto(id, photoId); await refresh(); } catch (e) { console.error(e); } };
   const setPartner = async (id, value) => { try { await cloud.setSpouse(familyId, id, value || null); await refresh(); } catch (e) { console.error(e); } };
 
-  const cropForPerson = (id, photo) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src: photo.src, imgW: photo.width, imgH: photo.height, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
+  const cropForPerson = (id, photo) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src: photo.src, imgW: photo.width, imgH: photo.height, zoom: 1, ox: 50, oy: 50, note: "", taggedIds: [], shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
   const cropEdit = (id, ph) => {
     const p = people.find((x) => x.id === id);
-    setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, imgW: ph.imgW, imgH: ph.imgH, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, note: ph.note || "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 });
+    setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, imgW: ph.imgW, imgH: ph.imgH, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, note: ph.note || "", taggedIds: ph.taggedIds || [], shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 });
     if (!ph.imgW || !ph.imgH) {
       const probe = new Image();
       probe.onload = () => setCrop((c) => (c && c.photoId === ph.id ? { ...c, imgW: probe.naturalWidth, imgH: probe.naturalHeight } : c));
       probe.src = ph.src;
     }
   };
-  const cropForForm = (photo) => setCrop({ target: "form", photoId: null, isNew: true, src: photo.src, imgW: photo.width, imgH: photo.height, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
+  const cropForForm = (photo) => setCrop({ target: "form", photoId: null, isNew: true, src: photo.src, imgW: photo.width, imgH: photo.height, zoom: 1, ox: 50, oy: 50, note: "", taggedIds: [], shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
 
   const saveCrop = async () => {
     const cs = crop;
     try {
-      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy, note: cs.note, imgW: cs.imgW, imgH: cs.imgH }], shape: cs.shape })); }
+      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy, note: cs.note, imgW: cs.imgW, imgH: cs.imgH, taggedIds: cs.taggedIds }], shape: cs.shape })); }
       else {
         if (cs.isNew) await cloud.addPhoto(familyId, cs.target, cs.src, cs);
         else await cloud.updatePhoto(cs.photoId, cs);
@@ -609,7 +624,7 @@ function FamiliarApp() {
           onEditPhoto={(ph) => me && cropEdit(me.id, ph)}
           onViewMom={() => setMomPreview(true)}
           onSignOut={() => supabase.auth.signOut()} />
-        {crop && <CropEditor state={crop} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
+        {crop && <CropEditor state={crop} people={people} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
       </>
     );
   }
@@ -664,6 +679,9 @@ function FamiliarApp() {
                   )}
                 </div>
                 {fp && fp.note && <p className="photoNote">{fp.note}</p>}
+                {fp && fp.taggedIds && fp.taggedIds.length > 0 && (
+                  <p className="photoTags">With {fp.taggedIds.map((id) => { const t = people.find((x) => x.id === id); return t && t.name; }).filter(Boolean).join(", ")}</p>
+                )}
                 <h1 className="name">{person.name}</h1>
                 {person.note && <p className="note">{person.note}</p>}
                 {person.photos && person.photos.length > 1 && (
@@ -794,7 +812,7 @@ function FamiliarApp() {
           onSetParent={(v) => updatePerson(editingPerson.id, { parentId: v || null })}
           onRemovePerson={() => removePerson(editingPerson.id)} />
       )}
-      {crop && <CropEditor state={crop} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
+      {crop && <CropEditor state={crop} people={people} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
     </>
   );
 }
@@ -932,6 +950,10 @@ const CSS = `
 .note{ font-size:19px; color:var(--soft); margin:2px 0 0; max-width:420px; }
 .photoCount{ color:var(--soft); font-size:14px; margin:0; }
 .photoNote{ font-family:'Fraunces',serif; font-style:italic; color:var(--soft); font-size:17px; margin:2px 0 0; max-width:420px; }
+.photoTags{ color:var(--honey); font-size:15px; margin:0; }
+.tagChips{ display:flex; flex-wrap:wrap; gap:8px; margin-top:2px; }
+.tagChip{ border:1px solid var(--line); background:#fff; color:var(--soft); font:inherit; font-weight:700; font-size:14px; padding:8px 14px; border-radius:999px; cursor:pointer; }
+.tagChip.on{ background:var(--sage); border-color:var(--sage); color:#fff; }
 .heroWrap{ position:relative; display:flex; align-items:center; justify-content:center; width:100%; margin:2px 0; }
 .heroPhoto{ display:flex; align-items:center; justify-content:center; cursor:pointer; }
 .photoArrow{ position:absolute; top:82%; transform:translateY(-50%); width:58px; height:58px; border-radius:50%; border:0; background:rgba(252,249,243,.92); color:var(--ink); font-size:32px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:pointer; z-index:2; }

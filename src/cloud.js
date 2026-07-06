@@ -42,7 +42,7 @@ export async function loadCircle() {
     (byMember[ph.member_id] = byMember[ph.member_id] || []).push({
       id: ph.id, src: urlMap[ph.storage_path] || "", storage_path: ph.storage_path,
       zoom: Number(ph.zoom), ox: Number(ph.ox), oy: Number(ph.oy), note: ph.note || "",
-      imgW: ph.img_w || null, imgH: ph.img_h || null,
+      imgW: ph.img_w || null, imgH: ph.img_h || null, taggedIds: ph.tagged_member_ids || [],
       is_main: ph.is_main, sort_order: ph.sort_order,
     });
   });
@@ -109,7 +109,8 @@ export async function addPhoto(familyId, memberId, dataURL, crop) {
   const { data, error } = await supabase.from("photos").insert({
     id, family_id: familyId, member_id: memberId, storage_path: path,
     zoom: crop.zoom, ox: crop.ox, oy: crop.oy, note: crop.note || "",
-    img_w: crop.imgW || null, img_h: crop.imgH || null, is_main: isMain, sort_order: count || 0,
+    img_w: crop.imgW || null, img_h: crop.imgH || null, tagged_member_ids: crop.taggedIds || [],
+    is_main: isMain, sort_order: count || 0,
   }).select().single();
   if (error) throw error;
   return data;
@@ -117,7 +118,10 @@ export async function addPhoto(familyId, memberId, dataURL, crop) {
 
 export async function updatePhoto(photoId, crop) {
   const { error } = await supabase.from("photos")
-    .update({ zoom: crop.zoom, ox: crop.ox, oy: crop.oy, note: crop.note || "", img_w: crop.imgW || null, img_h: crop.imgH || null })
+    .update({
+      zoom: crop.zoom, ox: crop.ox, oy: crop.oy, note: crop.note || "",
+      img_w: crop.imgW || null, img_h: crop.imgH || null, tagged_member_ids: crop.taggedIds || [],
+    })
     .eq("id", photoId);
   if (error) throw error;
 }
