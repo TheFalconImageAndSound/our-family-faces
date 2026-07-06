@@ -18,6 +18,7 @@ const SEED = [
 
 const initials = (n) => ((n || "?").trim().split(/\s+/).map((w) => w[0] || "").slice(0, 2).join("").toUpperCase()) || "?";
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const FRAME_ASPECT = 3 / 4; // width / height, matches the CSS aspectRatio used everywhere
 
 function resizeImage(file, max = 720, quality = 0.74) {
   return new Promise((resolve, reject) => {
@@ -31,12 +32,27 @@ function resizeImage(file, max = 720, quality = 0.74) {
         const c = document.createElement("canvas");
         c.width = width; c.height = height;
         c.getContext("2d").drawImage(img, 0, 0, width, height);
-        resolve(c.toDataURL("image/jpeg", quality));
+        resolve({ src: c.toDataURL("image/jpeg", quality), width, height });
       };
       img.onerror = reject; img.src = reader.result;
     };
     reader.onerror = reject; reader.readAsDataURL(file);
   });
+}
+
+// How far (as a translate %, relative to the frame's own size) a photo can be
+// panned at a given zoom level. object-fit:cover always leaves the frame fully
+// covered with zero slack in one axis and some overflow in the other; zooming
+// multiplies both, which is what unlocks panning in the axis that had none.
+function panRange(imgW, imgH, zoom) {
+  if (!imgW || !imgH) return { maxX: 0, maxY: 0 };
+  const coverScale = Math.max(FRAME_ASPECT / imgW, 1 / imgH);
+  const excessW = (imgW * coverScale) / FRAME_ASPECT;
+  const excessH = (imgH * coverScale) / 1;
+  return {
+    maxX: Math.max(0, ((excessW * zoom - 1) / 2) * 100),
+    maxY: Math.max(0, ((excessH * zoom - 1) / 2) * 100),
+  };
 }
 
 
@@ -50,16 +66,35 @@ function Frame({ person, photo, size, draggable, onDrag }) {
       </div>
     );
   }
+  const zoom = photo.zoom ?? 1;
+  const ox = photo.ox ?? 50, oy = photo.oy ?? 50;
+  const known = photo.imgW && photo.imgH;
+  const { maxX, maxY } = known ? panRange(photo.imgW, photo.imgH, zoom) : { maxX: 0, maxY: 0 };
+  const imgStyle = known
+    ? { width: "100%", height: "100%", objectFit: "cover", objectPosition: "50% 50%",
+        transform: `translate(${((ox - 50) / 50) * maxX}%, ${((oy - 50) / 50) * maxY}%) scale(${zoom})` }
+    : { width: "100%", height: "100%", objectFit: "cover", objectPosition: `${ox}% ${oy}%`, transform: `scale(${zoom})` };
   const dragProps = draggable ? {
     style: { ...common, touchAction: "none", cursor: "grab" },
     onPointerDown: (e) => { drag.current = { x: e.clientX, y: e.clientY }; e.currentTarget.setPointerCapture(e.pointerId); },
-    onPointerMove: (e) => { if (!drag.current) return; const dx = e.clientX - drag.current.x, dy = e.clientY - drag.current.y; drag.current = { x: e.clientX, y: e.clientY }; onDrag(dx, dy); },
+    onPointerMove: (e) => {
+      if (!drag.current) return;
+      const dx = e.clientX - drag.current.x, dy = e.clientY - drag.current.y;
+      drag.current = { x: e.clientX, y: e.clientY };
+      if (known) {
+        const boxPx = typeof size === "number" ? size : 250;
+        const dOx = maxX > 0 ? -(dx * 5000) / (maxX * boxPx) : 0;
+        const dOy = maxY > 0 ? -(dy * 5000) / (maxY * boxPx) : 0;
+        onDrag(dOx, dOy);
+      } else {
+        onDrag(-dx * 0.3, -dy * 0.3); // legacy fallback for photos saved before natural size was tracked
+      }
+    },
     onPointerUp: () => { drag.current = null; },
   } : { style: common };
   return (
     <div className="frame" {...dragProps}>
-      <img src={photo.src} draggable={false} alt={(person && person.name) || ""}
-        style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: `${photo.ox ?? 50}% ${photo.oy ?? 50}%`, transform: `scale(${photo.zoom ?? 1})` }} />
+      <img src={photo.src} draggable={false} alt={(person && person.name) || ""} style={imgStyle} />
     </div>
   );
 }
@@ -76,14 +111,14 @@ function Uploader({ onPick, className, children }) {
 
 function CropEditor({ state, onChange, onSave, onCancel, onRemove }) {
   const person = { name: state.name, c1: state.c1, c2: state.c2 };
-  const photo = { src: state.src, zoom: state.zoom, ox: state.ox, oy: state.oy };
+  const photo = { src: state.src, zoom: state.zoom, ox: state.ox, oy: state.oy, imgW: state.imgW, imgH: state.imgH };
   return (
     <div className="modalWrap">
       <div className="modal">
         <p className="addTitle">Adjust photo</p>
         <div className="cropStage">
           <Frame person={person} photo={photo} size={250} draggable
-            onDrag={(dx, dy) => onChange({ ox: clamp(state.ox - (dx * 0.3) / state.zoom, 0, 100), oy: clamp(state.oy - (dy * 0.3) / state.zoom, 0, 100) })} />
+            onDrag={(dOx, dOy) => onChange({ ox: clamp(state.ox + dOx, 0, 100), oy: clamp(state.oy + dOy, 0, 100) })} />
         </div>
         <p className="cropHint">Drag the photo to reposition</p>
         <label className="sliderRow"><span>Zoom</span>
@@ -390,14 +425,22 @@ function FamiliarApp() {
   const makeMain = async (id, photoId) => { try { await cloud.setMainPhoto(id, photoId); await refresh(); } catch (e) { console.error(e); } };
   const setPartner = async (id, value) => { try { await cloud.setSpouse(familyId, id, value || null); await refresh(); } catch (e) { console.error(e); } };
 
-  const cropForPerson = (id, src) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
-  const cropEdit = (id, ph) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, note: ph.note || "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
-  const cropForForm = (src) => setCrop({ target: "form", photoId: null, isNew: true, src, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
+  const cropForPerson = (id, photo) => { const p = people.find((x) => x.id === id); setCrop({ target: id, photoId: null, isNew: true, src: photo.src, imgW: photo.width, imgH: photo.height, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 }); };
+  const cropEdit = (id, ph) => {
+    const p = people.find((x) => x.id === id);
+    setCrop({ target: id, photoId: ph.id, isNew: false, src: ph.src, imgW: ph.imgW, imgH: ph.imgH, zoom: ph.zoom, ox: ph.ox, oy: ph.oy, note: ph.note || "", shape: "square", name: p && p.name, c1: p && p.c1, c2: p && p.c2 });
+    if (!ph.imgW || !ph.imgH) {
+      const probe = new Image();
+      probe.onload = () => setCrop((c) => (c && c.photoId === ph.id ? { ...c, imgW: probe.naturalWidth, imgH: probe.naturalHeight } : c));
+      probe.src = ph.src;
+    }
+  };
+  const cropForForm = (photo) => setCrop({ target: "form", photoId: null, isNew: true, src: photo.src, imgW: photo.width, imgH: photo.height, zoom: 1, ox: 50, oy: 50, note: "", shape: "square", name: form.name || "New", c1: "#B7AE9E", c2: "#8C8475" });
 
   const saveCrop = async () => {
     const cs = crop;
     try {
-      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy, note: cs.note }], shape: cs.shape })); }
+      if (cs.target === "form") { setForm((f) => ({ ...f, photos: [{ id: "tmp", src: cs.src, zoom: cs.zoom, ox: cs.ox, oy: cs.oy, note: cs.note, imgW: cs.imgW, imgH: cs.imgH }], shape: cs.shape })); }
       else {
         if (cs.isNew) await cloud.addPhoto(familyId, cs.target, cs.src, cs);
         else await cloud.updatePhoto(cs.photoId, cs);
@@ -480,7 +523,7 @@ function FamiliarApp() {
       <>
         <ContributorView me={me} subjectName={subjectName}
           onField={(k, v) => me && updatePerson(me.id, { [k]: v })}
-          onAddPhoto={(src) => me && cropForPerson(me.id, src)}
+          onAddPhoto={(photo) => me && cropForPerson(me.id, photo)}
           onEditPhoto={(ph) => me && cropEdit(me.id, ph)}
           onSignOut={() => supabase.auth.signOut()} />
         {crop && <CropEditor state={crop} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
@@ -660,7 +703,7 @@ function FamiliarApp() {
       )}
       {editingPerson && (
         <PersonEditor person={editingPerson} all={people} onClose={() => setEditingId(null)}
-          onAddPhoto={(src) => cropForPerson(editingPerson.id, src)}
+          onAddPhoto={(photo) => cropForPerson(editingPerson.id, photo)}
           onEditPhoto={(ph) => cropEdit(editingPerson.id, ph)}
           onMakeMain={(pid) => makeMain(editingPerson.id, pid)}
           onField={(k, v) => updatePerson(editingPerson.id, { [k]: v })}
