@@ -201,3 +201,9 @@ export async function revokeContributor(id) {
   const { error } = await supabase.from("family_contributors").delete().eq("id", id);
   if (error) throw error;
 }
+
+export async function getMyContributorMemberId() {
+  const { data, error } = await supabase.from("family_contributors").select("member_id").limit(1);
+  if (error) throw error;
+  return data && data.length ? data[0].member_id : null;
+}

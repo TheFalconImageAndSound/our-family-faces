@@ -142,7 +142,7 @@ function PersonEditor({ person, all, onClose, onAddPhoto, onEditPhoto, onMakeMai
         <button className="back" onClick={onClose}>‹ Done</button>
         <div className="editPreview"><Frame person={person} photo={photos[0]} size={170} /></div>
         <h3 className="contribH" style={{ textAlign: "center" }}>{person.name}</h3>
-        <p className="thumbsLabel">Photos ({photos.length}/5)</p>
+        <p className="thumbsLabel">Photos ({photos.length}/10)</p>
         <div className="thumbs">
           {photos.map((ph, i) => (
             <div key={ph.id} className="thumb">
@@ -150,7 +150,7 @@ function PersonEditor({ person, all, onClose, onAddPhoto, onEditPhoto, onMakeMai
               {i === 0 ? <span className="mainTag">Main</span> : <button className="tlink" onClick={() => onMakeMain(ph.id)}>Make main</button>}
             </div>
           ))}
-          {photos.length < 5 && (<Uploader className="addTile" onPick={onAddPhoto}><span>＋</span><small>Add</small></Uploader>)}
+          {photos.length < 10 && (<Uploader className="addTile" onPick={onAddPhoto}><span>＋</span><small>Add</small></Uploader>)}
         </div>
         <label className="field"><span>Name</span><input value={person.name} onChange={(e) => onField("name", e.target.value)} /></label>
         <label className="field"><span>How they're related to Mom</span><input value={person.relation || ""} onChange={(e) => onField("relation", e.target.value)} /></label>
@@ -270,7 +270,7 @@ function PublicRequestAccess({ code }) {
   );
 }
 
-function ContributorView({ me, subjectName, onField, onAddPhoto, onEditPhoto, onSignOut }) {
+function ContributorView({ me, subjectName, onField, onAddPhoto, onEditPhoto, onViewMom, onSignOut }) {
   if (!me) {
     return (
       <>
@@ -293,18 +293,93 @@ function ContributorView({ me, subjectName, onField, onAddPhoto, onEditPhoto, on
           <h2 className="header">Keep your photo up to date</h2>
           <p className="sub">This is what {subjectName} sees for you. Update it anytime.</p>
           <div className="editPreview"><Frame person={me} photo={photos[0]} size={170} /></div>
-          <p className="thumbsLabel">Photos ({photos.length}/5)</p>
+          <p className="thumbsLabel">Photos ({photos.length}/10)</p>
           <div className="thumbs">
             {photos.map((ph) => (
               <div key={ph.id} className="thumb">
                 <button className="thumbBtn" onClick={() => onEditPhoto(ph)}><Frame person={me} photo={ph} size={64} /></button>
               </div>
             ))}
-            {photos.length < 5 && (<Uploader className="addTile" onPick={onAddPhoto}><span>＋</span><small>Add</small></Uploader>)}
+            {photos.length < 10 && (<Uploader className="addTile" onPick={onAddPhoto}><span>＋</span><small>Add</small></Uploader>)}
           </div>
           <label className="field"><span>Your name</span><input value={me.name} onChange={(e) => onField("name", e.target.value)} /></label>
           <label className="field"><span>How you're related to {subjectName}</span><input value={me.relation || ""} onChange={(e) => onField("relation", e.target.value)} /></label>
           <label className="field"><span>A little note (optional)</span><input value={me.note || ""} onChange={(e) => onField("note", e.target.value)} /></label>
+          <button className="ghost" onClick={onViewMom}>See what {subjectName} sees →</button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// Read-only mirror of Mom's own screen -- for an approved contributor to
+// check what the whole circle looks like. No edit controls, no PIN/unlock
+// path back into admin mode (there isn't one to guard here at all).
+function MomScreen({ people, onBack }) {
+  const [userView, setUserView] = useState("grid");
+  const [idx, setIdx] = useState(0);
+  const [focusPhoto, setFocusPhoto] = useState(0);
+  const visible = people.filter((p) => !p.is_subject);
+  const openPerson = (id) => { const i = visible.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setUserView("focus"); } };
+  const person = visible[Math.min(idx, visible.length - 1)] || visible[0];
+  const fp = person && person.photos && person.photos.length ? person.photos[Math.min(focusPhoto, person.photos.length - 1)] : null;
+
+  return (
+    <>
+      <style>{CSS}</style>
+      <div className="app">
+        <div className="bar">
+          <span className="barLabel">Viewing only · you can't edit here</span>
+          <button className="back" onClick={onBack}>‹ Back</button>
+        </div>
+        <div className="stage">
+          {userView === "grid" && (
+            <div className="scroll">
+              <p className="eyebrow">Our Family Faces</p>
+              <h2 className="header">The people who love you</h2>
+              <div className="grid">
+                {visible.map((p) => (
+                  <button key={p.id} className="card" onClick={() => openPerson(p.id)}>
+                    <Frame person={p} photo={p.photos && p.photos[0]} size={132} />
+                    <span className="cardName">{p.name}</span>
+                    <span className="cardRel">{p.relation}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {userView === "focus" && person && (
+            <div className="focus" key={person.id}>
+              <div className="focusTop"><button className="back" onClick={() => setUserView("grid")}>‹ Everyone</button></div>
+              <div className="focusBody">
+                <p className="relation">{person.relation}</p>
+                <div className="heroWrap">
+                  {person.photos && person.photos.length > 1 && (
+                    <button className="photoArrow left" aria-label="Previous photo" onClick={() => setFocusPhoto((focusPhoto - 1 + person.photos.length) % person.photos.length)}>‹</button>
+                  )}
+                  <div className="heroPhoto" onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)}>
+                    <Frame person={person} photo={fp} size={"min(90vw, 62vh, 460px)"} />
+                  </div>
+                  {person.photos && person.photos.length > 1 && (
+                    <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
+                  )}
+                </div>
+                {fp && fp.note && <p className="photoNote">{fp.note}</p>}
+                <h1 className="name">{person.name}</h1>
+                {person.note && <p className="note">{person.note}</p>}
+                {person.photos && person.photos.length > 1 && (
+                  <div className="photoThumbs">
+                    {person.photos.map((ph, i) => (
+                      <button key={ph.id} className={"photoThumb" + (i === Math.min(focusPhoto, person.photos.length - 1) ? " on" : "")} onClick={() => setFocusPhoto(i)}>
+                        <Frame person={person} photo={ph} size={54} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </>
@@ -329,6 +404,8 @@ function FamiliarApp() {
   const [familyId, setFamilyId] = useState(null);
   const [family, setFamily] = useState(null);
   const [role, setRole] = useState(null);
+  const [myMemberId, setMyMemberId] = useState(null);
+  const [momPreview, setMomPreview] = useState(false);
   const [pending, setPending] = useState([]);
   const [contributors, setContributors] = useState([]);
   const [qrUrl, setQrUrl] = useState("");
@@ -356,9 +433,13 @@ function FamiliarApp() {
       try {
         await ensureFamily(session.user.id);
         const r = await cloud.loadCircle();
+        const isOwner = r.family && r.family.owner_id === session.user.id;
+        let memberId = null;
+        if (!isOwner) { try { memberId = await cloud.getMyContributorMemberId(); } catch (e) { console.error(e); } }
         if (!cancelled) {
           setFamilyId(r.familyId); setPeople(r.people); setFamily(r.family);
-          setRole(r.family && r.family.owner_id === session.user.id ? "owner" : "contributor");
+          setRole(isOwner ? "owner" : "contributor");
+          setMyMemberId(memberId);
         }
       } catch (e) { console.error(e); }
       if (!cancelled) setLoading(false);
@@ -518,13 +599,15 @@ function FamiliarApp() {
   if (loading) return (<><style>{CSS}</style><div className="app"><div className="loader">Setting up…</div></div></>);
 
   if (role === "contributor") {
-    const me = people[0];
+    const me = people.find((p) => p.id === myMemberId) || people[0];
+    if (momPreview) return <MomScreen people={people} onBack={() => setMomPreview(false)} />;
     return (
       <>
         <ContributorView me={me} subjectName={subjectName}
           onField={(k, v) => me && updatePerson(me.id, { [k]: v })}
           onAddPhoto={(photo) => me && cropForPerson(me.id, photo)}
           onEditPhoto={(ph) => me && cropEdit(me.id, ph)}
+          onViewMom={() => setMomPreview(true)}
           onSignOut={() => supabase.auth.signOut()} />
         {crop && <CropEditor state={crop} onChange={(patch) => setCrop((c) => ({ ...c, ...patch }))} onSave={saveCrop} onCancel={() => setCrop(null)} onRemove={!crop.isNew ? removeCrop : undefined} />}
       </>
