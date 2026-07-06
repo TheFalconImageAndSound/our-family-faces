@@ -217,6 +217,9 @@ export default function Familiar() {
   }, [session]);
 
   const visible = people.filter((p) => !p.is_subject);
+  const subject = people.find((p) => p.is_subject);
+  const subjectName = (subject && subject.name) || "Mom";
+  const inviteCode = subjectName.toUpperCase().replace(/[^A-Z0-9]/g, "") + "-7Q2K";
 
   const openPerson = (id) => { const i = visible.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setSide("user"); setUserView("focus"); } };
   const move = (d) => { setIdx((i) => (i + d + visible.length) % visible.length); setFocusPhoto(0); };
@@ -276,7 +279,7 @@ export default function Familiar() {
     setCrop(null);
   };
 
-  const copyLink = async () => { try { await navigator.clipboard.writeText("ourfamilyfaces.com/c/MARY-7Q2K"); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch {} };
+  const copyLink = async () => { try { await navigator.clipboard.writeText("ourfamilyfaces.com/c/" + inviteCode); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch {} };
 
   const lockToMom = () => {
     let code = "";
@@ -416,7 +419,7 @@ export default function Familiar() {
                   <p className="sub">Send one link to the whole family. Anyone opens it on their own phone and adds a photo — no account, no app to install.</p>
                   <div className="inviteCard">
                     <div className="qrBox"><span>QR code</span><small>scannable code appears here in the live app</small></div>
-                    <div className="linkRow"><code className="link">ourfamilyfaces.com/c/MARY-7Q2K</code><button className="copy" onClick={copyLink}>{copied ? "Copied" : "Copy"}</button></div>
+                    <div className="linkRow"><code className="link">ourfamilyfaces.com/c/{inviteCode}</code><button className="copy" onClick={copyLink}>{copied ? "Copied" : "Copy"}</button></div>
                     <button className="ghost" onClick={() => setContrib({ open: true, sent: false, name: "", relation: "", photo: null })}>Preview what they see →</button>
                     <p className="soon">Preview only here. In the live version this syncs to your family's private space and new photos land in People for you to approve.</p>
                   </div>
@@ -425,13 +428,13 @@ export default function Familiar() {
                       {!contrib.sent ? (
                         <>
                           <p className="eyebrow">From a family member's phone</p>
-                          <h3 className="contribH">Add yourself to Mary's circle</h3>
+                          <h3 className="contribH">Add yourself to {subjectName}'s circle</h3>
                           <div className="addPhotoRow">
                             <Frame person={{ name: contrib.name || "?", shape: "square", c1: "#9DB0A8", c2: "#6E847B" }} photo={contrib.photo ? { src: contrib.photo, zoom: 1, ox: 50, oy: 50 } : null} size={64} />
                             <Uploader className="choose" onPick={(d) => setContrib({ ...contrib, photo: d })}>{contrib.photo ? "Change photo" : "Take / choose photo"}</Uploader>
                           </div>
                           <label className="field"><span>Your name</span><input value={contrib.name} onChange={(e) => setContrib({ ...contrib, name: e.target.value })} placeholder="e.g. Hannah" /></label>
-                          <label className="field"><span>How you're related to Mary</span><input value={contrib.relation} onChange={(e) => setContrib({ ...contrib, relation: e.target.value })} placeholder="e.g. Her granddaughter" /></label>
+                          <label className="field"><span>How you're related to {subjectName}</span><input value={contrib.relation} onChange={(e) => setContrib({ ...contrib, relation: e.target.value })} placeholder="e.g. Her granddaughter" /></label>
                           <button className="add" onClick={() => setContrib({ ...contrib, sent: true })}>Send to the family</button>
                           <button className="ghost" onClick={() => setContrib({ ...contrib, open: false })}>Close preview</button>
                         </>
@@ -439,7 +442,7 @@ export default function Familiar() {
                         <div className="thanks">
                           <div className="check">✓</div>
                           <p className="thanksH">Thank you{contrib.name ? ", " + contrib.name : ""}!</p>
-                          <p className="thanksP">Mary's family will see your photo soon.</p>
+                          <p className="thanksP">{subjectName}'s family will see your photo soon.</p>
                           <button className="ghost" onClick={() => setContrib({ open: false, sent: false, name: "", relation: "", photo: null })}>Close preview</button>
                         </div>
                       )}
