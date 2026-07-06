@@ -42,12 +42,12 @@ function resizeImage(file, max = 720, quality = 0.74) {
 function Frame({ person, photo, size, draggable, onDrag }) {
   const drag = useRef(null);
   const square = person && person.shape === "square";
-  const br = square ? (typeof size === "number" ? Math.round(size * 0.16) + "px" : "12%") : "50%";
-  const common = { width: size, height: size, borderRadius: br };
+  const br = square ? "14%" : "50%";
+  const common = { width: size, aspectRatio: "3 / 4", borderRadius: br };
   if (!photo) {
     return (
       <div className="frame ph" style={{ ...common, background: `radial-gradient(120% 120% at 30% 25%, ${(person&&person.c1)||"#9aa"}, ${(person&&person.c2)||"#677"})` }}>
-        <span style={{ fontSize: typeof size === "number" ? size * 0.34 : "3rem" }}>{initials(person && person.name)}</span>
+        <span style={{ fontSize: typeof size === "number" ? size * 0.3 : "2.6rem" }}>{initials(person && person.name)}</span>
       </div>
     );
   }
@@ -352,7 +352,7 @@ export default function Familiar() {
                     <button className="photoArrow left" aria-label="Previous photo" onClick={() => setFocusPhoto((focusPhoto - 1 + person.photos.length) % person.photos.length)}>‹</button>
                   )}
                   <div className="heroPhoto" onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)}>
-                    <Frame person={person} photo={fp} size={"min(86vw, 66vh, 500px)"} />
+                    <Frame person={person} photo={fp} size={"min(64.5vw, 49.5vh, 375px)"} />
                   </div>
                   {person.photos && person.photos.length > 1 && (
                     <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
