@@ -1,12 +1,17 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import QRCode from "qrcode";
 import { supabase, ensureFamily } from "./supabaseClient.js";
 import * as cloud from "./cloud.js";
 
 // ── "Familiar" ──────────────────────────────────────────────────────────────
-// USER SIDE: grid → one-at-a-time.   FAMILY SIDE: people · tree · invite.
+// USER SIDE: grid → one-at-a-time.   FAMILY SIDE: people · tree · admin.
 // Tree is a true family tree: couples joined by a marriage line, descending
 // from each couple down to their children and on to the next generation.
+//
+// LOCKED ("child mode"): the family hands the device to Mom locked to her
+// screen. Built for an iPad on a stand: big faces, landscape/portrait layouts,
+// no iOS long-press/zoom escape hatches, quiet background re-sync, and an
+// optional slideshow when no one has touched it for a while.
 
 const SEED = [
   { id: "dad",    name: "Dad",    relation: "Your husband",         note: "Married 52 years.",            shape: "square", c1: "#7C90A8", c2: "#566B86", photos: [], spouseId: "mom",   parentId: null },
@@ -19,6 +24,95 @@ const SEED = [
 const initials = (n) => ((n || "?").trim().split(/\s+/).map((w) => w[0] || "").slice(0, 2).join("").toUpperCase()) || "?";
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const FRAME_ASPECT = 3 / 4; // width / height, matches the CSS aspectRatio used everywhere
+
+// ── Locked-screen timing ──
+const IDLE_MS = 2 * 60 * 1000;                 // no touches this long → idle action (slideshow / back home)
+const REFRESH_MS = 10 * 60 * 1000;             // locked screen quietly re-syncs this often
+const RETRY_MS = 30 * 1000;                    // …or this often while it has nothing to show yet
+const SLIDE_MS = 9000;                         // slideshow: time per face
+const HOLD_MS = 1500;                          // press-and-hold on the hidden corner to unlock
+const URL_REUSE_MS = 5 * 24 * 60 * 60 * 1000;  // signed photo URLs last 7 days; keep reusing one for 5
+
+// Per-device preferences (deliberately not synced: they describe this iPad).
+function readPref(key, fallback = "") { try { const v = localStorage.getItem(key); return v == null ? fallback : v; } catch { return fallback; } }
+function writePref(key, value) { try { if (value == null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch {} }
+
+const joinNames = (names) => (names.length <= 1 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names[names.length - 1]);
+
+function useViewport() {
+  const read = () => ({ w: document.documentElement.clientWidth || window.innerWidth, h: window.innerHeight });
+  const [vp, setVp] = useState(read);
+  useEffect(() => {
+    let raf = 0;
+    const on = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => setVp(read())); };
+    window.addEventListener("resize", on);
+    window.addEventListener("orientationchange", on);
+    return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", on); window.removeEventListener("orientationchange", on); };
+  }, []);
+  return vp;
+}
+
+const isTablet = (vp) => Math.min(vp.w, vp.h) >= 600;
+const isWide = (vp) => vp.w > vp.h && vp.w >= 700; // landscape iPad (or a desktop window): photo beside the words
+
+function gridLayout(vp) {
+  const cols = vp.w >= 1000 ? 4 : vp.w >= 620 ? 3 : 2;
+  const pad = vp.w >= 620 ? 32 : 22;
+  const gap = vp.w >= 620 ? 22 : 16;
+  const content = Math.min(vp.w, 1180) - 2 * pad;
+  const card = (content - gap * (cols - 1)) / cols;
+  return { cols, gap, face: Math.round(clamp(card - 34, 96, 240)) };
+}
+
+// Width of the big photo on a person's page. `chrome` = height of any bar above it.
+// On a portrait iPad, leave room for everything under the photo so nothing
+// needs scrolling. Sized per person (not per photo) so it doesn't jump around
+// while she flips through their photos.
+function heroSize(vp, chrome, person) {
+  const h = vp.h - chrome;
+  if (isWide(vp)) return Math.round(clamp(Math.min((h - 120) * 0.75, vp.w * 0.5), 150, 720));
+  if (!isTablet(vp)) return Math.round(clamp(Math.min(vp.w * 0.9, vp.h * 0.62, 460), 150, 460));
+  const photos = person.photos || [];
+  const noteLines = person.note ? Math.ceil(person.note.length / 40) : 0;
+  const below = 290
+    + (photos.length > 1 ? 118 : 0)
+    + (photos.some((p) => p.note) ? 46 : 0)
+    + (photos.some((p) => p.taggedIds && p.taggedIds.length) ? 40 : 0)
+    + (noteLines ? 14 + noteLines * 32 : 0);
+  return Math.round(clamp(Math.min(vp.w * 0.86, (h - below) * 0.75), 300, 700));
+}
+
+// Every re-sync mints new signed URLs, which would make every photo re-download
+// (and flicker). Keep the URL we already have for the same file while it's fresh.
+function keepFreshUrls(prev, next) {
+  const old = {};
+  prev.forEach((p) => (p.photos || []).forEach((ph) => { if (ph.storage_path && ph.src) old[ph.storage_path] = ph; }));
+  const now = Date.now();
+  return next.map((p) => ({
+    ...p,
+    photos: (p.photos || []).map((ph) => {
+      const o = old[ph.storage_path];
+      if (o && (!ph.src || (o.srcAt && now - o.srcAt < URL_REUSE_MS))) return { ...ph, src: o.src, srcAt: o.srcAt };
+      return ph;
+    }),
+  }));
+}
+
+// Tap, or swipe left/right, on the big photo.
+function useSwipe({ onNext, onPrev, onTap }) {
+  const start = useRef(null);
+  return {
+    onPointerDown: (e) => { start.current = { x: e.clientX, y: e.clientY }; },
+    onPointerUp: (e) => {
+      const s = start.current; start.current = null;
+      if (!s) return;
+      const dx = e.clientX - s.x, dy = e.clientY - s.y;
+      if (Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.3) (dx < 0 ? onNext : onPrev)();
+      else if (Math.abs(dx) < 40 && Math.abs(dy) < 40 && onTap) onTap();
+    },
+    onPointerCancel: () => { start.current = null; },
+  };
+}
 
 function resizeImage(file, max = 720, quality = 0.74) {
   return new Promise((resolve, reject) => {
@@ -106,6 +200,230 @@ function Uploader({ onPick, className, children }) {
       <input type="file" accept="image/*" style={{ display: "none" }}
         onChange={async (e) => { const f = e.target.files && e.target.files[0]; if (f) { try { onPick(await resizeImage(f)); } catch {} } e.target.value = ""; }} />
     </label>
+  );
+}
+
+// ── Her screen: everyone, one person, and the idle slideshow ────────────────
+
+function HerHome({ people, vp, onOpen }) {
+  const visible = people.filter((p) => !p.is_subject);
+  const { cols, gap, face } = gridLayout(vp);
+  return (
+    <div className="scroll home">
+      <p className="eyebrow">Our Family Faces</p>
+      <h2 className="header homeH">The people who love you</h2>
+      {visible.length === 0 ? (
+        <p className="sub">Your family is getting their photos ready.</p>
+      ) : (
+        <div className="grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gap }}>
+          {visible.map((p) => (
+            <button key={p.id} className="card" onClick={() => onOpen(p.id)}>
+              <Frame person={p} photo={p.photos && p.photos[0]} size={face} />
+              <span className="cardName">{p.name}</span>
+              {p.relation && <span className="cardRel">{p.relation}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PersonFocus({ person, people, vp, chrome, onBack }) {
+  const [pi, setPi] = useState(0);
+  const photos = person.photos || [];
+  const n = photos.length;
+  const cur = n ? Math.min(pi, n - 1) : 0;
+  const fp = n ? photos[cur] : null;
+  const go = (d) => { if (n > 1) setPi((cur + d + n) % n); };
+  const swipe = useSwipe({ onNext: () => go(1), onPrev: () => go(-1), onTap: () => go(1) });
+  const wide = isWide(vp);
+  const size = heroSize(vp, chrome, person);
+  const thumb = isTablet(vp) ? 72 : 54;
+  const tagNames = fp && fp.taggedIds ? fp.taggedIds.map((id) => { const t = people.find((x) => x.id === id); return t && t.name; }).filter(Boolean) : [];
+
+  const hero = (
+    <div className="heroWrap">
+      <div className="heroPhoto" {...swipe}>
+        <Frame person={person} photo={fp} size={size} />
+      </div>
+      {n > 1 && <button className="photoArrow left" aria-label="Previous photo" onClick={() => go(-1)}>‹</button>}
+      {n > 1 && <button className="photoArrow right" aria-label="Next photo" onClick={() => go(1)}>›</button>}
+    </div>
+  );
+  const caption = (
+    <>
+      {fp && fp.note && <p className="photoNote">{fp.note}</p>}
+      {tagNames.length > 0 && <p className="photoTags">With {joinNames(tagNames)}</p>}
+    </>
+  );
+  const thumbs = n > 1 && (
+    <div className="photoThumbs">
+      {photos.map((ph, i) => (
+        <button key={ph.id} className={"photoThumb" + (i === cur ? " on" : "")} aria-label={"Photo " + (i + 1)} onClick={() => setPi(i)}>
+          <Frame person={person} photo={ph} size={thumb} />
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="focus">
+      <div className="focusTop"><button className="back" onClick={onBack}>‹ Everyone</button></div>
+      {wide ? (
+        <div className="focusBody wide">
+          {hero}
+          <div className="infoCol">
+            {person.relation && <p className="relation">{person.relation}</p>}
+            <h1 className="name">{person.name}</h1>
+            {person.note && <p className="note">{person.note}</p>}
+            {caption}
+            {thumbs}
+          </div>
+        </div>
+      ) : (
+        <div className="focusBody">
+          {person.relation && <p className="relation">{person.relation}</p>}
+          {hero}
+          {caption}
+          <h1 className="name">{person.name}</h1>
+          {person.note && <p className="note">{person.note}</p>}
+          {thumbs}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Full-screen, one face at a time, with the day and date. Round one shows
+// everyone's main photo, round two their second photo, and so on.
+function Slideshow({ people, vp, onTap }) {
+  const cast = people.filter((p) => !p.is_subject);
+  const withPhotos = cast.filter((p) => p.photos && p.photos.length);
+  const pool = withPhotos.length ? withPhotos : cast;
+  const total = pool.reduce((a, p) => a + Math.max(1, (p.photos || []).length), 0);
+  const [k, setK] = useState(0);
+  const [now, setNow] = useState(() => new Date());
+
+  const slideAt = (i) => {
+    if (!pool.length) return { person: null, photo: null };
+    const person = pool[i % pool.length];
+    const ps = person.photos || [];
+    return { person, photo: ps.length ? ps[Math.floor(i / pool.length) % ps.length] : null };
+  };
+
+  useEffect(() => {
+    const id = setInterval(() => { setNow(new Date()); if (total > 1) setK((x) => x + 1); }, SLIDE_MS);
+    return () => clearInterval(id);
+  }, [total]);
+
+  const { person, photo } = slideAt(k);
+  const next = slideAt(k + 1).photo;
+  useEffect(() => { if (next && next.src) { const im = new Image(); im.src = next.src; } }, [next && next.src]);
+
+  const dateLine = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })
+    + " · " + now.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
+  if (!person) return <div className="slideshow" onClick={() => onTap(null)}><p className="slideDate">{dateLine}</p></div>;
+
+  const wide = isWide(vp);
+  const size = Math.round(wide
+    ? clamp(Math.min((vp.h - 160) * 0.75, vp.w * 0.5), 160, 760)
+    : clamp(Math.min(vp.w * 0.86, (vp.h - 300) * 0.75), 160, 680));
+  return (
+    <div className="slideshow" onClick={() => onTap(person.id)} role="button" aria-label={"See more of " + person.name}>
+      <p className="slideDate">{dateLine}</p>
+      <div key={k} className={"slide" + (wide ? " wide" : "")}>
+        <Frame person={person} photo={photo} size={size} />
+        <div className="slideText">
+          {person.relation && <p className="relation">{person.relation}</p>}
+          <h1 className="name slideName">{person.name}</h1>
+          {photo && photo.note && <p className="photoNote">{photo.note}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Big-button code pad, used both to choose the family code and to unlock.
+// Also works with a hardware keyboard.
+function PinPad({ mode, subjectName, check, onDone, onCancel, onForgot }) {
+  const [entry, setEntry] = useState("");
+  const [first, setFirst] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [shakes, setShakes] = useState(0);
+  const [forgot, setForgot] = useState(false);
+  const busy = useRef(false);
+
+  const finish = (code) => {
+    busy.current = false;
+    if (mode === "unlock") {
+      if (check(code)) { onDone(code); return; }
+      setEntry(""); setMsg("That's not the code. Try again."); setShakes((s) => s + 1);
+      return;
+    }
+    if (first == null) { setFirst(code); setEntry(""); return; }
+    if (code === first) { onDone(code); return; }
+    setFirst(null); setEntry(""); setMsg("Those didn't match. Let's start again."); setShakes((s) => s + 1);
+  };
+  const press = (d) => {
+    if (busy.current) return;
+    if (d === "del") { setEntry((e) => e.slice(0, -1)); return; }
+    if (entry.length >= 4) return;
+    const next = entry + d;
+    setMsg(""); setEntry(next);
+    if (next.length === 4) { busy.current = true; setTimeout(() => finish(next), 160); }
+  };
+
+  const keys = useRef({});
+  keys.current = { press, onCancel, forgot };
+  useEffect(() => {
+    const onKey = (e) => {
+      if (keys.current.forgot) return;
+      if (/^[0-9]$/.test(e.key)) keys.current.press(e.key);
+      else if (e.key === "Backspace") keys.current.press("del");
+      else if (e.key === "Escape") keys.current.onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const title = mode === "unlock" ? "Family code" : first == null ? "Choose a 4-digit code" : "Type it once more";
+  const sub = mode === "unlock" ? "Enter the code to open the family side."
+    : first == null ? `You'll use it to get back to the family side from ${subjectName}'s screen.` : "Just to be sure.";
+
+  return (
+    <div className="modalWrap" onClick={onCancel}>
+      <div className="modal pinModal" role="dialog" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        {forgot ? (
+          <>
+            <p className="addTitle">Forgot the code?</p>
+            <p className="pinSub">Signing this device out clears the code. Sign back in with your email link, then choose a new one.</p>
+            <button className="add" onClick={onForgot}>Sign out of this device</button>
+            <button className="ghost" onClick={() => setForgot(false)}>Back</button>
+          </>
+        ) : (
+          <>
+            <p className="addTitle">{title}</p>
+            <p className="pinSub">{sub}</p>
+            <div key={shakes} className={"pinDots" + (shakes ? " shake" : "")} aria-hidden="true">
+              {[0, 1, 2, 3].map((i) => <span key={i} className={"pinDot" + (i < entry.length ? " on" : "")} />)}
+            </div>
+            <p className="pinMsg" role="alert">{msg}</p>
+            <div className="keypad">
+              {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((d) => (
+                <button key={d} type="button" className="key" onClick={() => press(d)}>{d}</button>
+              ))}
+              <span />
+              <button type="button" className="key" onClick={() => press("0")}>0</button>
+              <button type="button" className="key del" aria-label="Delete" onClick={() => press("del")}>⌫</button>
+            </div>
+            <button className="ghost" onClick={onCancel}>Cancel</button>
+            {mode === "unlock" && onForgot && <button className="tlink forgot" onClick={() => setForgot(true)}>Forgot the code?</button>}
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -221,6 +539,21 @@ function SignIn() {
   );
 }
 
+// Shown instead of the sign-in form when a locked device loses its sign-in,
+// so Mom gets a calm message rather than an email form.
+function Reconnect({ onSignIn }) {
+  return (
+    <div className="signinWrap">
+      <div className="signinCard" style={{ textAlign: "center" }}>
+        <p className="eyebrow">Our Family Faces</p>
+        <h2 className="header">This needs a quick hand</h2>
+        <p className="sub">Please ask someone in your family to reconnect it.</p>
+        <button className="ghost" onClick={onSignIn}>I'm family — sign in</button>
+      </div>
+    </div>
+  );
+}
+
 function PublicRequestAccess({ code }) {
   const [status, setStatus] = useState("loading"); // loading | invalid | form | sent
   const [subjectName, setSubjectName] = useState("");
@@ -328,13 +661,11 @@ function ContributorView({ me, subjectName, onField, onAddPhoto, onEditPhoto, on
 // check what the whole circle looks like. No edit controls, no PIN/unlock
 // path back into admin mode (there isn't one to guard here at all).
 function MomScreen({ people, onBack }) {
-  const [userView, setUserView] = useState("grid");
-  const [idx, setIdx] = useState(0);
-  const [focusPhoto, setFocusPhoto] = useState(0);
-  const visible = people.filter((p) => !p.is_subject);
-  const openPerson = (id) => { const i = visible.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setUserView("focus"); } };
-  const person = visible[Math.min(idx, visible.length - 1)] || visible[0];
-  const fp = person && person.photos && person.photos.length ? person.photos[Math.min(focusPhoto, person.photos.length - 1)] : null;
+  const vp = useViewport();
+  const [view, setView] = useState("grid");
+  const [focusId, setFocusId] = useState(null);
+  const person = focusId ? people.find((p) => p.id === focusId && !p.is_subject) : null;
+  useLayoutEffect(() => { window.scrollTo(0, 0); }, [view, focusId]);
 
   return (
     <>
@@ -345,56 +676,8 @@ function MomScreen({ people, onBack }) {
           <button className="back" onClick={onBack}>‹ Back</button>
         </div>
         <div className="stage">
-          {userView === "grid" && (
-            <div className="scroll">
-              <p className="eyebrow">Our Family Faces</p>
-              <h2 className="header">The people who love you</h2>
-              <div className="grid">
-                {visible.map((p) => (
-                  <button key={p.id} className="card" onClick={() => openPerson(p.id)}>
-                    <Frame person={p} photo={p.photos && p.photos[0]} size={132} />
-                    <span className="cardName">{p.name}</span>
-                    <span className="cardRel">{p.relation}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {userView === "focus" && person && (
-            <div className="focus" key={person.id}>
-              <div className="focusTop"><button className="back" onClick={() => setUserView("grid")}>‹ Everyone</button></div>
-              <div className="focusBody">
-                <p className="relation">{person.relation}</p>
-                <div className="heroWrap">
-                  {person.photos && person.photos.length > 1 && (
-                    <button className="photoArrow left" aria-label="Previous photo" onClick={() => setFocusPhoto((focusPhoto - 1 + person.photos.length) % person.photos.length)}>‹</button>
-                  )}
-                  <div className="heroPhoto" onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)}>
-                    <Frame person={person} photo={fp} size={"min(90vw, 62vh, 460px)"} />
-                  </div>
-                  {person.photos && person.photos.length > 1 && (
-                    <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
-                  )}
-                </div>
-                {fp && fp.note && <p className="photoNote">{fp.note}</p>}
-                {fp && fp.taggedIds && fp.taggedIds.length > 0 && (
-                  <p className="photoTags">With {fp.taggedIds.map((id) => { const t = people.find((x) => x.id === id); return t && t.name; }).filter(Boolean).join(", ")}</p>
-                )}
-                <h1 className="name">{person.name}</h1>
-                {person.note && <p className="note">{person.note}</p>}
-                {person.photos && person.photos.length > 1 && (
-                  <div className="photoThumbs">
-                    {person.photos.map((ph, i) => (
-                      <button key={ph.id} className={"photoThumb" + (i === Math.min(focusPhoto, person.photos.length - 1) ? " on" : "")} onClick={() => setFocusPhoto(i)}>
-                        <Frame person={person} photo={ph} size={54} />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+          {(view === "grid" || !person) && <HerHome people={people} vp={vp} onOpen={(id) => { setFocusId(id); setView("focus"); }} />}
+          {view === "focus" && person && <PersonFocus key={person.id} person={person} people={people} vp={vp} chrome={72} onBack={() => setView("grid")} />}
         </div>
       </div>
     </>
@@ -402,13 +685,13 @@ function MomScreen({ people, onBack }) {
 }
 
 function FamiliarApp() {
+  const vp = useViewport();
   const [people, setPeople] = useState([]);
   const [loading, setLoading] = useState(true);
   const [side, setSide] = useState("user");
   const [userView, setUserView] = useState("grid");
   const [famView, setFamView] = useState("people");
-  const [idx, setIdx] = useState(0);
-  const [focusPhoto, setFocusPhoto] = useState(0);
+  const [focusId, setFocusId] = useState(null);
   const [form, setForm] = useState({ name: "", relation: "", note: "", photos: [], shape: "square" });
   const [editingId, setEditingId] = useState(null);
   const [crop, setCrop] = useState(null);
@@ -424,10 +707,23 @@ function FamiliarApp() {
   const [pending, setPending] = useState([]);
   const [contributors, setContributors] = useState([]);
   const [qrUrl, setQrUrl] = useState("");
-  const [locked, setLocked] = useState(() => { try { return localStorage.getItem("off:locked") === "1"; } catch { return false; } });
-  const [pinPad, setPinPad] = useState(false);
-  const [pinEntry, setPinEntry] = useState("");
+
+  // Locked-screen ("child mode") state. All per-device.
+  const [locked, setLocked] = useState(() => readPref("off:locked") === "1");
+  const [pin, setPin] = useState(null); // null | { mode: "set" | "unlock", then?: "lock" }
+  const [hasPin, setHasPin] = useState(() => !!readPref("off:pin"));
+  const [slideshow, setSlideshow] = useState(false);
+  const [idleMode, setIdleMode] = useState(() => readPref("off:idle", "slideshow")); // slideshow | home | off
+  const [wakeOn, setWakeOn] = useState(() => readPref("off:wake") === "1");
+  const [signInAnyway, setSignInAnyway] = useState(false);
   const holdRef = useRef(null);
+  const gridScroll = useRef(0);
+
+  // Keyed on the user id, not the session object: Supabase hands us a fresh
+  // session object on every hourly token refresh (and on app wake), which used
+  // to re-run the whole setup and flash "Setting up…" on Mom's screen.
+  const userId = session && session.user ? session.user.id : null;
+  const hasPeople = people.length > 0;
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => { setSession(data.session); setAuthReady(true); });
@@ -436,23 +732,23 @@ function FamiliarApp() {
   }, []);
 
   const refresh = async () => {
-    try { const r = await cloud.loadCircle(); setFamilyId(r.familyId); setPeople(r.people); setFamily(r.family); }
+    try { const r = await cloud.loadCircle(); setFamilyId(r.familyId); setPeople((prev) => keepFreshUrls(prev, r.people)); setFamily(r.family); }
     catch (e) { console.error(e); }
   };
 
   useEffect(() => {
-    if (!session) return;
+    if (!userId) return;
     let cancelled = false;
     (async () => {
       setLoading(true);
       try {
-        await ensureFamily(session.user.id);
+        await ensureFamily(userId);
         const r = await cloud.loadCircle();
-        const isOwner = r.family && r.family.owner_id === session.user.id;
+        const isOwner = r.family && r.family.owner_id === userId;
         let memberId = null;
         if (!isOwner) { try { memberId = await cloud.getMyContributorMemberId(); } catch (e) { console.error(e); } }
         if (!cancelled) {
-          setFamilyId(r.familyId); setPeople(r.people); setFamily(r.family);
+          setFamilyId(r.familyId); setPeople((prev) => keepFreshUrls(prev, r.people)); setFamily(r.family);
           setRole(isOwner ? "owner" : "contributor");
           setMyMemberId(memberId);
         }
@@ -460,7 +756,7 @@ function FamiliarApp() {
       if (!cancelled) setLoading(false);
     })();
     return () => { cancelled = true; };
-  }, [session]);
+  }, [userId]);
 
   useEffect(() => {
     if (famView !== "admin" || !familyId || role !== "owner") return;
@@ -474,6 +770,85 @@ function FamiliarApp() {
     return () => { cancelled = true; };
   }, [famView, familyId, role]);
 
+  // Locked: quietly re-sync so photos the family adds from their phones show
+  // up on their own, and photo links never reach their 7-day expiry. Also
+  // re-syncs whenever the iPad wakes up or the Wi-Fi comes back.
+  useEffect(() => {
+    if (!locked || !userId) return;
+    const tick = () => { if (document.visibilityState === "visible") refresh(); };
+    const id = setInterval(tick, hasPeople ? REFRESH_MS : RETRY_MS);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("online", tick);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", tick); window.removeEventListener("online", tick); };
+  }, [locked, userId, hasPeople]);
+
+  // Locked: shut the iOS escape hatches — pinch/double-tap zoom, long-press
+  // menus (Save Image, Share, Look Up), text selection, image drag, and
+  // pull-to-refresh. CSS for these hangs off html.kiosk.
+  useEffect(() => {
+    if (!locked) return;
+    const root = document.documentElement;
+    root.classList.add("kiosk");
+    const block = (e) => e.preventDefault();
+    const multi = (e) => { if (e.touches && e.touches.length > 1) e.preventDefault(); };
+    document.addEventListener("gesturestart", block);
+    document.addEventListener("gesturechange", block);
+    document.addEventListener("contextmenu", block);
+    document.addEventListener("touchmove", multi, { passive: false });
+    return () => {
+      root.classList.remove("kiosk");
+      document.removeEventListener("gesturestart", block);
+      document.removeEventListener("gesturechange", block);
+      document.removeEventListener("contextmenu", block);
+      document.removeEventListener("touchmove", multi);
+    };
+  }, [locked]);
+
+  // Locked + "keep the screen on": hold a screen wake lock, re-taking it
+  // whenever the app comes back to the front (iOS drops it when hidden).
+  useEffect(() => {
+    if (!locked || !wakeOn || !("wakeLock" in navigator)) return;
+    let lock = null, dead = false;
+    const take = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const l = await navigator.wakeLock.request("screen");
+        if (dead) l.release().catch(() => {}); else lock = l;
+      } catch {}
+    };
+    take();
+    document.addEventListener("visibilitychange", take);
+    return () => { dead = true; document.removeEventListener("visibilitychange", take); if (lock) lock.release().catch(() => {}); };
+  }, [locked, wakeOn]);
+
+  // Locked: after a couple of quiet minutes, close whatever's open and either
+  // start the slideshow or just go back to everyone.
+  useEffect(() => {
+    if (!locked || idleMode === "off") return;
+    let t = null;
+    const arm = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        setPin(null);
+        gridScroll.current = 0;
+        setSide("user"); setUserView("grid");
+        window.scrollTo(0, 0);
+        if (idleMode === "slideshow") setSlideshow(true);
+      }, IDLE_MS);
+    };
+    const evs = ["pointerdown", "keydown", "wheel"];
+    evs.forEach((ev) => window.addEventListener(ev, arm, true));
+    arm();
+    return () => { clearTimeout(t); evs.forEach((ev) => window.removeEventListener(ev, arm, true)); };
+  }, [locked, idleMode]);
+
+  // Opening a person starts at the top; coming back to everyone returns to
+  // where she was in the grid.
+  useLayoutEffect(() => {
+    if (side !== "user") return;
+    window.scrollTo(0, userView === "grid" ? gridScroll.current : 0);
+  }, [side, userView, focusId]);
+
   const visible = people.filter((p) => !p.is_subject);
   const subject = people.find((p) => p.is_subject);
   const subjectName = (subject && subject.name) || (family && family.subject_name) || "Mom";
@@ -486,8 +861,12 @@ function FamiliarApp() {
     return () => { cancelled = true; };
   }, [inviteLink]);
 
-  const openPerson = (id) => { const i = visible.findIndex((x) => x.id === id); if (i >= 0) { setIdx(i); setFocusPhoto(0); setSide("user"); setUserView("focus"); } };
-  const move = (d) => { setIdx((i) => (i + d + visible.length) % visible.length); setFocusPhoto(0); };
+  const openPerson = (id) => {
+    setSlideshow(false);
+    if (!id) return;
+    if (side === "user" && userView === "grid") gridScroll.current = window.scrollY;
+    setFocusId(id); setSide("user"); setUserView("focus");
+  };
 
   const updatePerson = async (id, patch) => {
     const target = people.find((p) => p.id === id);
@@ -589,29 +968,37 @@ function FamiliarApp() {
     catch (e) { console.error(e); }
   };
 
-  const lockToMom = () => {
-    let code = "";
-    try { code = localStorage.getItem("off:pin") || ""; } catch {}
-    if (!code) {
-      const set = window.prompt("Set a 4-digit code so you can get back into Family later:");
-      if (!set || !/^[0-9]{4}$/.test(set)) { alert("Please use exactly 4 digits."); return; }
-      try { localStorage.setItem("off:pin", set); } catch {}
-    }
-    try { localStorage.setItem("off:locked", "1"); } catch {}
+  // ── Lock / unlock ──
+  const doLock = () => {
+    writePref("off:locked", "1");
+    setPin(null); setEditingId(null); setCrop(null); setSlideshow(false);
+    gridScroll.current = 0;
     setSide("user"); setUserView("grid"); setLocked(true);
   };
-  const tryUnlock = () => {
-    let code = "";
-    try { code = localStorage.getItem("off:pin") || ""; } catch {}
-    if (code && pinEntry === code) {
-      try { localStorage.removeItem("off:locked"); } catch {}
-      setLocked(false); setPinPad(false); setPinEntry(""); setSide("family");
-    } else { setPinEntry(""); alert("That code didn't match."); }
+  const lockToMom = () => { if (readPref("off:pin")) doLock(); else setPin({ mode: "set", then: "lock" }); };
+  const pinDone = (code) => {
+    if (pin && pin.mode === "set") {
+      writePref("off:pin", code); setHasPin(true);
+      if (pin.then === "lock") doLock(); else setPin(null);
+      return;
+    }
+    writePref("off:locked", null);
+    setLocked(false); setPin(null); setSlideshow(false); setSide("family");
   };
+  const forgotPin = async () => {
+    writePref("off:locked", null); writePref("off:pin", null);
+    setHasPin(false); setLocked(false); setPin(null); setSlideshow(false);
+    await supabase.auth.signOut();
+  };
+  const holdStart = () => { clearTimeout(holdRef.current); holdRef.current = setTimeout(() => setPin({ mode: "unlock" }), HOLD_MS); };
+  const holdEnd = () => clearTimeout(holdRef.current);
 
   if (!authReady) return (<><style>{CSS}</style><div className="app"><div className="loader">Loading…</div></div></>);
-  if (!session) return (<><style>{CSS}</style><SignIn /></>);
-  if (loading) return (<><style>{CSS}</style><div className="app"><div className="loader">Setting up…</div></div></>);
+  if (!session) {
+    if (locked && !signInAnyway) return (<><style>{CSS}</style><Reconnect onSignIn={() => setSignInAnyway(true)} /></>);
+    return (<><style>{CSS}</style><SignIn /></>);
+  }
+  if (loading) return (<><style>{CSS}</style><div className="app"><div className="loader">{locked ? "One moment…" : "Setting up…"}</div></div></>);
 
   if (role === "contributor") {
     const me = people.find((p) => p.id === myMemberId) || people[0];
@@ -629,9 +1016,8 @@ function FamiliarApp() {
     );
   }
 
-  const person = visible[Math.min(idx, visible.length - 1)] || visible[0];
+  const person = focusId ? visible.find((p) => p.id === focusId) : null;
   const editingPerson = people.find((p) => p.id === editingId);
-  const fp = person && person.photos && person.photos.length ? person.photos[Math.min(focusPhoto, person.photos.length - 1)] : null;
 
   return (
     <>
@@ -646,67 +1032,23 @@ function FamiliarApp() {
         </div>}
 
         <div className="stage">
-          {side === "user" && userView === "grid" && (
-            <div className="scroll">
-              <p className="eyebrow">Our Family Faces</p>
-              <h2 className="header">The people who love you</h2>
-              <div className="grid">
-                {visible.map((p) => (
-                  <button key={p.id} className="card" onClick={() => openPerson(p.id)}>
-                    <Frame person={p} photo={p.photos && p.photos[0]} size={132} />
-                    <span className="cardName">{p.name}</span>
-                    <span className="cardRel">{p.relation}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+          {side === "user" && (userView === "grid" || !person) && <HerHome people={people} vp={vp} onOpen={openPerson} />}
 
           {side === "user" && userView === "focus" && person && (
-            <div className="focus" key={person.id}>
-              <div className="focusTop"><button className="back" onClick={() => setUserView("grid")}>‹ Everyone</button></div>
-              <div className="focusBody">
-                <p className="relation">{person.relation}</p>
-                <div className="heroWrap">
-                  {person.photos && person.photos.length > 1 && (
-                    <button className="photoArrow left" aria-label="Previous photo" onClick={() => setFocusPhoto((focusPhoto - 1 + person.photos.length) % person.photos.length)}>‹</button>
-                  )}
-                  <div className="heroPhoto" onClick={() => person.photos && person.photos.length > 1 && setFocusPhoto((focusPhoto + 1) % person.photos.length)}>
-                    <Frame person={person} photo={fp} size={"min(90vw, 62vh, 460px)"} />
-                  </div>
-                  {person.photos && person.photos.length > 1 && (
-                    <button className="photoArrow right" aria-label="Next photo" onClick={() => setFocusPhoto((focusPhoto + 1) % person.photos.length)}>›</button>
-                  )}
-                </div>
-                {fp && fp.note && <p className="photoNote">{fp.note}</p>}
-                {fp && fp.taggedIds && fp.taggedIds.length > 0 && (
-                  <p className="photoTags">With {fp.taggedIds.map((id) => { const t = people.find((x) => x.id === id); return t && t.name; }).filter(Boolean).join(", ")}</p>
-                )}
-                <h1 className="name">{person.name}</h1>
-                {person.note && <p className="note">{person.note}</p>}
-                {person.photos && person.photos.length > 1 && (
-                  <div className="photoThumbs">
-                    {person.photos.map((ph, i) => (
-                      <button key={ph.id} className={"photoThumb" + (i === Math.min(focusPhoto, person.photos.length - 1) ? " on" : "")} onClick={() => setFocusPhoto(i)}>
-                        <Frame person={person} photo={ph} size={54} />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+            <PersonFocus key={person.id} person={person} people={people} vp={vp} chrome={locked ? 0 : 54} onBack={() => setUserView("grid")} />
           )}
 
           {side === "family" && (
             <div className="scroll">
               <p className="eyebrow">Family <button className="signout" onClick={() => supabase.auth.signOut()}>Sign out</button></p>
-              <h2 className="header">Mom's circle</h2>
+              <h2 className="header">{subjectName}'s circle</h2>
               <div className="seg famSeg">
                 <button className={"segBtn" + (famView === "people" ? " on" : "")} onClick={() => setFamView("people")}>People</button>
                 <button className={"segBtn" + (famView === "tree" ? " on" : "")} onClick={() => setFamView("tree")}>Tree</button>
                 <button className={"segBtn" + (famView === "admin" ? " on" : "")} onClick={() => setFamView("admin")}>Admin</button>
               </div>
-              <button className="handBtn" onClick={lockToMom}>Hand to Mom — lock to her screen</button>
+              <button className="handBtn" onClick={lockToMom}>Hand to {subjectName} — lock to her screen</button>
+              <p className="handHint">To get back in later, press and hold the top-right corner of the screen for two seconds, then enter your code.</p>
 
               {famView === "people" && (
                 <>
@@ -727,7 +1069,7 @@ function FamiliarApp() {
                       <Uploader className="choose" onPick={cropForForm}>{form.photos && form.photos.length ? "Change photo" : "Choose photo"}</Uploader>
                     </div>
                     <label className="field"><span>Their name</span><input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Father Pat" /></label>
-                    <label className="field"><span>How they're related to Mom</span><input value={form.relation} onChange={(e) => setForm({ ...form, relation: e.target.value })} placeholder="e.g. Her priest" /></label>
+                    <label className="field"><span>How they're related to {subjectName}</span><input value={form.relation} onChange={(e) => setForm({ ...form, relation: e.target.value })} placeholder="e.g. Her priest" /></label>
                     <label className="field"><span>A little note (optional)</span><input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} placeholder="e.g. Visits every month" /></label>
                     <button className="add" onClick={addPerson}>Add to the circle</button>
                     <p className="soon">After adding, tap them to add photos and set who they're married to or a child of.</p>
@@ -745,6 +1087,25 @@ function FamiliarApp() {
 
               {famView === "admin" && (
                 <>
+                  <div className="deviceCard">
+                    <p className="addTitle">This device</p>
+                    <label className="field"><span>While locked, when no one has touched it for 2 minutes</span>
+                      <select className="select" value={idleMode} onChange={(e) => { setIdleMode(e.target.value); writePref("off:idle", e.target.value); }}>
+                        <option value="slideshow">Show a slideshow of everyone</option>
+                        <option value="home">Go back to everyone</option>
+                        <option value="off">Stay where it is</option>
+                      </select></label>
+                    <label className="toggleRow">
+                      <input type="checkbox" checked={wakeOn} onChange={(e) => { setWakeOn(e.target.checked); writePref("off:wake", e.target.checked ? "1" : "0"); }} />
+                      <span>Keep the screen on while it's locked (best with the iPad plugged in)</span>
+                    </label>
+                    <div className="deviceLinks">
+                      <button className="tlink" onClick={() => { setSide("user"); setUserView("grid"); setSlideshow(true); }}>Preview the slideshow</button>
+                      <button className="tlink" onClick={() => setPin({ mode: "set" })}>{hasPin ? "Change the unlock code" : "Set the unlock code"}</button>
+                    </div>
+                    <p className="soon">These settings only apply to this device. To keep {subjectName} inside the app on an iPad, also turn on Guided Access (Settings › Accessibility › Guided Access), open this app, and triple-click the top or Home button.</p>
+                  </div>
+
                   <p className="sub">Share this link or QR code. Family members request access, and you decide who gets in.</p>
                   <div className="inviteCard">
                     <div className="qrBox">
@@ -783,24 +1144,17 @@ function FamiliarApp() {
         </div>
       </div>
 
+      {slideshow && <Slideshow people={people} vp={vp} onTap={openPerson} />}
       {locked && (
-        <>
-          <button className="unlockHot" aria-label="Unlock"
-            onPointerDown={() => { holdRef.current = setTimeout(() => setPinPad(true), 1200); }}
-            onPointerUp={() => clearTimeout(holdRef.current)}
-            onPointerLeave={() => clearTimeout(holdRef.current)} />
-          {pinPad && (
-            <div className="modalWrap" onClick={() => { setPinPad(false); setPinEntry(""); }}>
-              <div className="modal" onClick={(e) => e.stopPropagation()}>
-                <p className="addTitle">Enter your code</p>
-                <input className="pinInput" inputMode="numeric" type="password" value={pinEntry}
-                  onChange={(e) => setPinEntry(e.target.value.replace(/[^0-9]/g, "").slice(0, 4))} placeholder="••••" />
-                <button className="add" onClick={tryUnlock}>Unlock</button>
-                <button className="ghost" onClick={() => { setPinPad(false); setPinEntry(""); }}>Cancel</button>
-              </div>
-            </div>
-          )}
-        </>
+        <button className="unlockHot" aria-label="Family unlock (press and hold)"
+          onPointerDown={holdStart} onPointerUp={holdEnd} onPointerLeave={holdEnd} onPointerCancel={holdEnd}
+          onContextMenu={(e) => e.preventDefault()} />
+      )}
+      {pin && (
+        <PinPad key={pin.mode} mode={pin.mode} subjectName={subjectName}
+          check={(code) => code === readPref("off:pin")}
+          onDone={pinDone} onCancel={() => setPin(null)}
+          onForgot={pin.mode === "unlock" ? forgotPin : undefined} />
       )}
       {editingPerson && (
         <PersonEditor person={editingPerson} all={people} onClose={() => setEditingId(null)}
@@ -909,44 +1263,63 @@ function Tree({ people, onPick }) {
   );
 }
 
+// Fonts load from index.html (<link>), not an @import here.
 const CSS = `
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Nunito:wght@400;600;700;800&display=swap');
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html{ -webkit-text-size-adjust:100%; touch-action:manipulation; }
+img{ -webkit-user-drag:none; }
 :root{ --paper:#F3EDE3; --card:#FCF9F3; --ink:#2C271F; --soft:#6B6358; --sage:#557A6C; --honey:#9E6B1E; --line:#E4DACB;
   font-family:'Nunito',system-ui,-apple-system,sans-serif; color:var(--ink); }
-.app{ background:var(--paper); min-height:100vh; display:flex; flex-direction:column; }
+body{ background:var(--paper); }
+.app{ background:var(--paper); min-height:100vh; min-height:100dvh; display:flex; flex-direction:column; }
 .loader{ flex:1; display:grid; place-items:center; min-height:60vh; color:var(--soft); font-size:18px; }
 @media (prefers-reduced-motion: no-preference){
-  .card,.round,.add,.back,.copy{ transition:transform .18s ease, box-shadow .18s ease; }
+  .card,.round,.add,.back,.copy,.key{ transition:transform .18s ease, box-shadow .18s ease, background-color .18s ease; }
   .focus,.contrib,.modal{ animation:fadeIn .26s ease both; }
-  @keyframes fadeIn{ from{opacity:0; transform:translateY(6px);} to{opacity:1; transform:none;} } }
-.bar{ display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; justify-content:space-between; padding:10px 16px; background:#EBE3D5; border-bottom:1px solid var(--line); }
+  .slide{ animation:slideIn 1.4s ease both; }
+  .shake{ animation:shake .42s ease both; }
+  @keyframes fadeIn{ from{opacity:0; transform:translateY(6px);} to{opacity:1; transform:none;} }
+  @keyframes slideIn{ from{opacity:0;} to{opacity:1;} }
+  @keyframes shake{ 15%,85%{ transform:translateX(-3px); } 30%,70%{ transform:translateX(6px); } 45%{ transform:translateX(-9px); } 60%{ transform:translateX(9px); } } }
+
+/* Locked to her screen ("child mode"): no selection, callouts, image drag, zoom or bounce. */
+html.kiosk, html.kiosk body{ overscroll-behavior:none; touch-action:pan-x pan-y; }
+html.kiosk *{ -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+html.kiosk img, html.kiosk svg image{ pointer-events:none; }
+
+.bar{ display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; justify-content:space-between; padding:10px 16px; padding-top:max(10px, env(safe-area-inset-top)); background:#EBE3D5; border-bottom:1px solid var(--line); }
 .barLabel{ font-size:12px; letter-spacing:.04em; color:var(--soft); text-transform:uppercase; }
 .seg{ display:flex; gap:4px; background:#DED4C3; padding:4px; border-radius:12px; }
 .segBtn{ border:0; background:transparent; font:inherit; font-weight:700; font-size:13px; color:var(--soft); padding:7px 13px; border-radius:9px; cursor:pointer; }
 .segBtn.on{ background:var(--card); color:var(--ink); box-shadow:0 1px 3px rgba(0,0,0,.08); }
 .famSeg{ width:max-content; margin:2px 0 18px; }
-.stage{ flex:1; display:flex; }
-.scroll{ flex:1; overflow:auto; padding:28px 22px 48px; max-width:760px; margin:0 auto; width:100%; }
+.stage{ flex:1; display:flex; min-width:0; }
+.scroll{ flex:1; overflow:auto; padding:28px max(22px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(22px, env(safe-area-inset-left)); max-width:760px; margin:0 auto; width:100%; }
+.scroll.home{ max-width:1180px; }
+@media(min-width:620px){ .scroll.home{ padding-top:36px; padding-left:max(32px, env(safe-area-inset-left)); padding-right:max(32px, env(safe-area-inset-right)); } }
 .eyebrow{ font-family:'Fraunces',serif; font-size:15px; color:var(--honey); margin:0 0 4px; font-style:italic; }
 .saved{ font-style:normal; font-family:'Nunito'; font-size:12px; color:var(--sage); }
 .header{ font-family:'Fraunces',serif; font-weight:600; font-size:30px; line-height:1.15; margin:0 0 6px; }
+.homeH{ margin-bottom:22px; }
 .sub{ color:var(--soft); font-size:16px; margin:4px 0 22px; }
 .frame{ overflow:hidden; flex:none; position:relative; background:#ece6da; box-shadow:0 6px 20px rgba(60,45,25,.18), inset 0 0 0 4px rgba(255,255,255,.4); }
 .frame.ph{ display:grid; place-items:center; color:#fff; font-weight:800; }
-.grid{ display:grid; grid-template-columns:repeat(2,1fr); gap:16px; }
-@media(min-width:620px){ .grid{ grid-template-columns:repeat(3,1fr); } }
-.card{ background:var(--card); border:1px solid var(--line); border-radius:22px; padding:22px 14px 18px; display:flex; flex-direction:column; align-items:center; gap:10px; cursor:pointer; font:inherit; }
+.grid{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.card{ background:var(--card); border:1px solid var(--line); border-radius:22px; padding:22px 14px 18px; display:flex; flex-direction:column; align-items:center; gap:10px; cursor:pointer; font:inherit; color:var(--ink); min-width:0; }
 .card:active{ transform:scale(.98); }
-.cardName{ font-family:'Fraunces',serif; font-weight:600; font-size:22px; }
-.cardRel{ font-size:14px; color:var(--honey); }
-.focus{ flex:1; display:flex; flex-direction:column; }
-.focusTop{ padding:16px 16px 0; }
+.cardName{ font-family:'Fraunces',serif; font-weight:600; font-size:22px; line-height:1.15; text-align:center; overflow-wrap:anywhere; }
+.cardRel{ font-size:14px; color:var(--honey); text-align:center; }
+.focus{ flex:1; display:flex; flex-direction:column; min-width:0; }
+.focusTop{ padding:max(16px, env(safe-area-inset-top)) 16px 0 max(16px, env(safe-area-inset-left)); }
 .back{ border:1px solid var(--line); background:var(--card); font:inherit; font-weight:700; font-size:18px; color:var(--ink); padding:12px 20px; border-radius:999px; cursor:pointer; box-shadow:0 2px 6px rgba(0,0,0,.06); }
 .back:active{ transform:scale(.97); }
-.focusBody{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:10px 20px 44px; gap:14px; }
+.focusBody{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:10px 20px calc(44px + env(safe-area-inset-bottom)); gap:14px; }
+.focusBody.wide{ flex-direction:row; gap:clamp(28px, 4vw, 56px); text-align:left; padding:8px max(32px, env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(32px, env(safe-area-inset-left)); }
+.infoCol{ display:flex; flex-direction:column; align-items:flex-start; gap:14px; flex:0 1 480px; min-width:0; }
+.focusBody.wide .photoThumbs{ justify-content:flex-start; }
 .relation{ font-family:'Fraunces',serif; font-style:italic; font-size:22px; color:var(--honey); margin:0; }
-.name{ font-family:'Fraunces',serif; font-weight:600; font-size:46px; margin:6px 0 0; }
+.name{ font-family:'Fraunces',serif; font-weight:600; font-size:46px; line-height:1.08; margin:6px 0 0; overflow-wrap:anywhere; }
+.focusBody.wide .name{ margin:0; }
 .note{ font-size:19px; color:var(--soft); margin:2px 0 0; max-width:420px; }
 .photoCount{ color:var(--soft); font-size:14px; margin:0; }
 .photoNote{ font-family:'Fraunces',serif; font-style:italic; color:var(--soft); font-size:17px; margin:2px 0 0; max-width:420px; }
@@ -954,13 +1327,36 @@ const CSS = `
 .tagChips{ display:flex; flex-wrap:wrap; gap:8px; margin-top:2px; }
 .tagChip{ border:1px solid var(--line); background:#fff; color:var(--soft); font:inherit; font-weight:700; font-size:14px; padding:8px 14px; border-radius:999px; cursor:pointer; }
 .tagChip.on{ background:var(--sage); border-color:var(--sage); color:#fff; }
-.heroWrap{ position:relative; display:flex; align-items:center; justify-content:center; width:100%; margin:2px 0; }
-.heroPhoto{ display:flex; align-items:center; justify-content:center; cursor:pointer; }
+.heroWrap{ position:relative; display:flex; flex:none; margin:2px 0; }
+.heroPhoto{ display:flex; align-items:center; justify-content:center; cursor:pointer; touch-action:pan-y; }
 .photoArrow{ position:absolute; top:82%; transform:translateY(-50%); width:58px; height:58px; border-radius:50%; border:0; background:rgba(252,249,243,.92); color:var(--ink); font-size:32px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:pointer; z-index:2; }
-.photoArrow.left{ left:4px; } .photoArrow.right{ right:4px; }
+.photoArrow.left{ left:10px; } .photoArrow.right{ right:10px; }
 .photoThumbs{ display:flex; justify-content:center; gap:12px; margin-top:8px; flex-wrap:wrap; }
-.photoThumb{ border:0; background:none; padding:0; cursor:pointer; border-radius:50%; outline:3px solid transparent; outline-offset:3px; opacity:.72; }
+.photoThumb{ border:0; background:none; padding:0; cursor:pointer; border-radius:12px; outline:3px solid transparent; outline-offset:3px; opacity:.72; }
 .photoThumb.on{ outline-color:var(--sage); opacity:1; }
+@media(min-width:700px){
+  .homeH{ font-size:40px; margin-bottom:28px; }
+  .scroll.home .eyebrow{ font-size:18px; }
+  .card{ padding:26px 16px 22px; gap:12px; border-radius:26px; }
+  .cardName{ font-size:27px; }
+  .cardRel{ font-size:17px; }
+  .back{ font-size:21px; padding:14px 26px; }
+  .relation{ font-size:27px; }
+  .name{ font-size:60px; }
+  .note{ font-size:23px; max-width:520px; }
+  .photoNote{ font-size:21px; max-width:520px; }
+  .photoTags{ font-size:18px; }
+  .photoArrow{ width:68px; height:68px; font-size:38px; }
+  .photoThumbs{ gap:16px; }
+}
+.slideshow{ position:fixed; inset:0; z-index:45; background:var(--paper); display:flex; align-items:center; justify-content:center; padding:calc(64px + env(safe-area-inset-top)) 24px calc(32px + env(safe-area-inset-bottom)); cursor:pointer; overflow:hidden; }
+.slideDate{ position:absolute; top:calc(20px + env(safe-area-inset-top)); left:0; right:0; margin:0; text-align:center; font-family:'Fraunces',serif; font-size:19px; color:var(--soft); }
+.slide{ display:flex; flex-direction:column; align-items:center; gap:20px; text-align:center; }
+.slide.wide{ flex-direction:row; gap:clamp(32px, 5vw, 72px); text-align:left; }
+.slideText{ display:flex; flex-direction:column; align-items:center; gap:8px; max-width:520px; }
+.slide.wide .slideText{ align-items:flex-start; }
+.slideName{ font-size:50px; margin:0; }
+@media(min-width:700px){ .slideName{ font-size:76px; } .slideDate{ font-size:24px; } }
 .dots{ display:flex; gap:8px; margin-top:6px; }
 .dot{ width:9px; height:9px; border-radius:50%; background:#D6CAB7; } .dot.on{ background:var(--sage); }
 .nav{ display:flex; gap:26px; margin-top:10px; }
@@ -977,7 +1373,8 @@ const CSS = `
 .row{ display:flex; align-items:center; gap:14px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:10px 14px; }
 .rowText{ display:flex; flex-direction:column; flex:1; } .rowName{ font-weight:800; font-size:17px; } .rowRel{ font-size:14px; color:var(--honey); }
 .rowChev{ color:var(--soft); font-size:24px; }
-.addCard,.inviteCard,.contrib{ background:var(--card); border:1px solid var(--line); border-radius:20px; padding:20px; }
+.addCard,.inviteCard,.contrib,.deviceCard{ background:var(--card); border:1px solid var(--line); border-radius:20px; padding:20px; }
+.deviceCard{ margin-bottom:22px; }
 .addTitle{ font-family:'Fraunces',serif; font-size:20px; font-weight:600; margin:0 0 14px; }
 .addPhotoRow{ display:flex; align-items:center; gap:16px; margin-bottom:16px; }
 .choose{ border:1px solid var(--sage); color:var(--sage); font:inherit; font-weight:700; font-size:15px; padding:11px 16px; border-radius:12px; background:#fff; }
@@ -985,7 +1382,11 @@ const CSS = `
 .field span{ font-size:14px; font-weight:700; color:var(--soft); }
 .field input,.select{ font:inherit; font-size:16px; padding:13px 14px; border:1px solid var(--line); border-radius:12px; background:#fff; color:var(--ink); }
 .field input:focus,.select:focus{ outline:2px solid var(--sage); outline-offset:1px; }
-.select{ appearance:none; -webkit-appearance:none; }
+.select{ appearance:none; -webkit-appearance:none; padding-right:38px; background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%236B6358' stroke-width='2'/%3E%3C/svg%3E") no-repeat right 14px center; }
+.toggleRow{ display:flex; align-items:center; gap:12px; font-size:15px; font-weight:700; color:var(--ink); margin:2px 0 14px; cursor:pointer; }
+.toggleRow input{ width:22px; height:22px; flex:none; accent-color:var(--sage); }
+.deviceLinks{ display:flex; flex-wrap:wrap; gap:8px 22px; margin:0 0 4px; }
+.deviceLinks .tlink{ font-size:15px; padding:6px 0; }
 .add{ width:100%; border:0; background:var(--sage); color:#fff; font:inherit; font-weight:800; font-size:17px; padding:15px; border-radius:14px; cursor:pointer; margin-top:2px; }
 .add:active{ transform:scale(.99); }
 .ghost{ width:100%; border:0; background:transparent; color:var(--soft); font:inherit; font-weight:700; font-size:15px; padding:13px; cursor:pointer; margin-top:8px; }
@@ -1002,14 +1403,25 @@ const CSS = `
 .thanksH{ font-family:'Fraunces',serif; font-size:22px; font-weight:600; margin:0 0 4px; }
 .thanksP{ color:var(--soft); margin:0 0 6px; }
 .modalWrap{ position:fixed; inset:0; background:rgba(36,30,22,.5); display:flex; align-items:center; justify-content:center; padding:18px; z-index:60; }
-.modal{ background:var(--card); border-radius:22px; padding:22px; width:100%; max-width:360px; }
+.modal{ background:var(--card); border-radius:22px; padding:22px; width:100%; max-width:360px; max-height:calc(100dvh - 36px); overflow:auto; }
+.pinModal{ text-align:center; }
+.pinSub{ color:var(--soft); font-size:14px; line-height:1.45; margin:-6px 0 16px; }
+.pinDots{ display:flex; justify-content:center; gap:18px; margin:4px 0 8px; }
+.pinDot{ width:16px; height:16px; border-radius:50%; border:2px solid var(--sage); }
+.pinDot.on{ background:var(--sage); }
+.pinMsg{ min-height:20px; color:#9C3B2E; font-size:14px; font-weight:700; margin:0 0 8px; }
+.keypad{ display:grid; grid-template-columns:repeat(3, 72px); gap:14px 22px; justify-content:center; margin:2px 0 6px; }
+.key{ width:72px; height:72px; border-radius:50%; border:1px solid var(--line); background:#fff; font:inherit; font-size:28px; font-weight:700; color:var(--ink); cursor:pointer; }
+.key:active{ background:var(--line); transform:scale(.95); }
+.key.del{ font-size:24px; border-color:transparent; background:transparent; color:var(--soft); }
+.tlink.forgot{ display:block; margin:2px auto 0; font-size:13px; padding:6px; }
 .cropStage{ display:flex; justify-content:center; padding:8px 0 4px; }
 .cropHint{ text-align:center; color:var(--soft); font-size:14px; margin:8px 0 16px; }
 .sliderRow{ display:flex; align-items:center; gap:12px; margin-bottom:16px; }
 .sliderRow span{ font-weight:700; color:var(--soft); font-size:14px; width:46px; }
 .sliderRow input[type=range]{ flex:1; accent-color:var(--sage); height:30px; }
 .sheetWrap{ position:fixed; inset:0; background:var(--paper); z-index:55; overflow:auto; }
-.sheet{ width:100%; max-width:620px; margin:0 auto; padding:16px 20px 48px; }
+.sheet{ width:100%; max-width:620px; margin:0 auto; padding:max(16px, env(safe-area-inset-top)) 20px calc(48px + env(safe-area-inset-bottom)); }
 .editPreview{ display:flex; justify-content:center; padding:10px 0 4px; }
 .thumbsLabel{ font-weight:800; font-size:14px; color:var(--soft); margin:8px 0 10px; }
 .thumbs{ display:flex; flex-wrap:wrap; gap:14px; margin-bottom:22px; align-items:flex-start; }
@@ -1019,12 +1431,13 @@ const CSS = `
 .mainTag{ font-size:12px; font-weight:700; color:var(--honey); }
 .addTile{ width:64px; height:64px; border:2px dashed var(--line); border-radius:14px; display:flex; flex-direction:column; align-items:center; justify-content:center; color:var(--soft); font-size:22px; font-weight:800; }
 .addTile small{ font-size:11px; font-weight:700; }
-.signinWrap{ min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; background:var(--paper); }
+.signinWrap{ min-height:100vh; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:var(--paper); }
 .signinCard{ background:var(--card); border:1px solid var(--line); border-radius:22px; padding:28px 24px; width:100%; max-width:420px; }
 .signinCard .header{ margin-top:4px; }
 .signerr{ color:#9C3B2E; font-size:14px; margin:0 0 12px; }
 .signout{ border:1px solid var(--line); background:var(--card); color:var(--soft); font:inherit; font-family:'Nunito'; font-style:normal; font-weight:700; font-size:12px; padding:4px 10px; border-radius:999px; cursor:pointer; margin-left:4px; }
-.handBtn{ width:100%; border:1px solid var(--line); background:var(--card); color:var(--soft); font:inherit; font-weight:700; font-size:14px; padding:12px; border-radius:12px; cursor:pointer; margin:0 0 18px; }
-.unlockHot{ position:fixed; top:0; left:0; width:56px; height:56px; background:transparent; border:0; padding:0; z-index:70; }
+.handBtn{ width:100%; border:1px solid var(--sage); background:var(--card); color:var(--sage); font:inherit; font-weight:800; font-size:15px; padding:13px; border-radius:12px; cursor:pointer; margin:0 0 6px; }
+.handHint{ font-size:13px; color:var(--soft); margin:0 2px 20px; line-height:1.45; }
+.unlockHot{ position:fixed; top:0; right:0; width:72px; height:72px; background:transparent; border:0; padding:0; z-index:70; touch-action:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
 .pinInput{ width:100%; font:inherit; font-size:28px; letter-spacing:.4em; text-align:center; padding:14px; border:1px solid var(--line); border-radius:12px; background:#fff; color:var(--ink); margin-bottom:14px; }
 `;

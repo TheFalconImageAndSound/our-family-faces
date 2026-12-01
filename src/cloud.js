@@ -38,9 +38,11 @@ export async function loadCircle() {
   }
 
   const byMember = {};
+  const now = Date.now();
   (photos || []).forEach((ph) => {
+    const src = urlMap[ph.storage_path] || "";
     (byMember[ph.member_id] = byMember[ph.member_id] || []).push({
-      id: ph.id, src: urlMap[ph.storage_path] || "", storage_path: ph.storage_path,
+      id: ph.id, src, srcAt: src ? now : 0, storage_path: ph.storage_path,
       zoom: Number(ph.zoom), ox: Number(ph.ox), oy: Number(ph.oy), note: ph.note || "",
       imgW: ph.img_w || null, imgH: ph.img_h || null, taggedIds: ph.tagged_member_ids || [],
       is_main: ph.is_main, sort_order: ph.sort_order,
