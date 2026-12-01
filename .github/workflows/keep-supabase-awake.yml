@@ -1,0 +1,43 @@
+# Supabase pauses free-tier projects after about a week without use. When that
+# happens the app can't sign in or load photos ("Failed to fetch") until someone
+# restores the project from the Supabase dashboard. This runs one tiny database
+# query twice a week so the project keeps looking used.
+#
+# If the query fails (for example, the project got paused anyway), the run
+# fails and GitHub emails you. You can also run it by hand from the repo's
+# Actions tab → "Keep Supabase awake" → "Run workflow".
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: "23 15 * * 1,4" # Mondays and Thursdays, 15:23 UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write # only for the "keep this schedule switched on" step
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # The same public values the app already ships in src/supabaseClient.js.
+      SUPABASE_URL: https://aemtphdnnejcikeeovmt.supabase.co
+      SUPABASE_KEY: sb_publishable_cm27ntOCnnFFZVCZ_lfV_Q_Pht9uF2q
+    steps:
+      - name: Keep this schedule switched on
+        # GitHub turns off schedules in public repos after 60 days with no
+        # commits. Re-enabling through the API is meant to reset that clock.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-supabase-awake.yml/enable"
+
+      - name: Query the database
+        run: |
+          curl --fail --silent --show-error --max-time 30 --retry 3 --retry-delay 20 \
+            -H "apikey: $SUPABASE_KEY" \
+            "$SUPABASE_URL/rest/v1/families?select=id&limit=1"
+          echo
+          echo "Supabase answered."
